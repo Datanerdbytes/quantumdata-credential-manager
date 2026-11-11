@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, anyhow, bail};
-use reqwest::{Method, blocking::Client};
+use reqwest::{Method, StatusCode, blocking::Client};
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -8,6 +8,8 @@ use crate::secrets::Database;
 
 const NOTION_API_BASE: &str = "https://api.notion.com/v1";
 const NOTION_API_VERSION: &str = "2025-09-03";
+const RATE_LIMIT_ATTEMPTS: u32 = 3;
+const MAX_RETRY_WAIT: Duration = Duration::from_secs(15);
 
 pub struct NotionClient {
     client: Client,
@@ -40,36 +42,56 @@ impl NotionClient {
     }
 
     fn send_json(&self, method: Method, url: &str, payload: &Value) -> Result<Value> {
-        let response = self
-            .client
-            .request(method, url)
-            .bearer_auth(&self.token)
-            .header("Notion-Version", NOTION_API_VERSION)
-            .json(payload)
-            .send()
-            .context("Failed to send request to Notion")?;
+        // Rate-limited requests are retried honoring Retry-After; everything
+        // else surfaces the HTTP status and the API's error body verbatim.
+        for attempt in 1..=RATE_LIMIT_ATTEMPTS {
+            let response = self
+                .client
+                .request(method.clone(), url)
+                .bearer_auth(&self.token)
+                .header("Notion-Version", NOTION_API_VERSION)
+                .json(payload)
+                .send()
+                .context("Failed to send request to Notion")?;
 
-        let status = response.status();
+            let status = response.status();
 
-        let body: Value = response
-            .json()
-            .context("Failed to parse Notion API response")?;
+            if status == StatusCode::TOO_MANY_REQUESTS && attempt < RATE_LIMIT_ATTEMPTS {
+                let wait = retry_after(&response).unwrap_or(Duration::from_secs(1));
+                std::thread::sleep(wait.min(MAX_RETRY_WAIT));
+                continue;
+            }
 
-        if !status.is_success() {
-            let code = body
-                .get("code")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown");
+            let body_text = response
+                .text()
+                .context("Failed to read the Notion API response")?;
 
-            let message = body
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("No error details provided");
+            let body: Value = serde_json::from_str(&body_text).with_context(|| {
+                format!(
+                    "Notion API returned a non-JSON response (HTTP {}): {}",
+                    status.as_u16(),
+                    truncate_body(&body_text)
+                )
+            })?;
 
-            bail!("Notion API error ({code}): {message}");
+            if !status.is_success() {
+                let code = body
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+
+                let message = body
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("No error details provided");
+
+                bail!("Notion API error ({code}): {message}");
+            }
+
+            return Ok(body);
         }
 
-        Ok(body)
+        unreachable!("the retry loop always returns or retries")
     }
 
     fn post_json(&self, url: &str, payload: &Value) -> Result<Value> {
@@ -126,6 +148,22 @@ fn update_payload(properties: &Value) -> Value {
 
 fn archive_payload() -> Value {
     json!({ "archived": true })
+}
+
+fn retry_after(response: &reqwest::blocking::Response) -> Option<Duration> {
+    let header = response.headers().get(reqwest::header::RETRY_AFTER)?;
+    let seconds = header.to_str().ok()?.trim().parse::<u64>().ok()?;
+    Some(Duration::from_secs(seconds.max(1)))
+}
+
+fn truncate_body(body: &str) -> String {
+    let body = body.trim();
+    if body.chars().count() <= 200 {
+        body.to_string()
+    } else {
+        let truncated: String = body.chars().take(200).collect();
+        format!("{truncated}…")
+    }
 }
 
 #[cfg(test)]
