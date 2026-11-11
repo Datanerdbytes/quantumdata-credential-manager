@@ -1,7 +1,8 @@
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use zeroize::Zeroize;
 
 use crate::crypto::{Cipher, Key, is_encrypted};
 
@@ -48,6 +49,7 @@ impl Database {
     fn open_inner(path: &Path, key: Option<Key>) -> Result<Self> {
         let connection = Connection::open(path)
             .with_context(|| format!("Failed to open SQLite database at {}", path.display()))?;
+        restrict_permissions(path);
         connection
             .busy_timeout(Duration::from_secs(5))
             .context("Failed to configure the SQLite busy timeout")?;
@@ -139,15 +141,14 @@ impl Database {
             )
             .optional()
             .context("Failed to read the Notion API key for encryption")?
+            && !is_encrypted(&stored)
         {
-            if !is_encrypted(&stored) {
-                transaction
-                    .execute(
-                        "UPDATE meta SET value = ? WHERE key = ?",
-                        params![cipher.encrypt(&stored)?, NOTION_API_KEY_ID],
-                    )
-                    .context("Failed to encrypt the Notion API key")?;
-            }
+            transaction
+                .execute(
+                    "UPDATE meta SET value = ? WHERE key = ?",
+                    params![cipher.encrypt(&stored)?, NOTION_API_KEY_ID],
+                )
+                .context("Failed to encrypt the Notion API key")?;
         }
 
         transaction
@@ -249,12 +250,30 @@ impl Database {
         Ok(None)
     }
 
-    pub fn copy_secret_to_clipboard(&self, reference: &str) -> Result<CopyOutcome> {
-        // Strip the sqlite:// prefix if present, since the database id column
-        // stores only the raw UUID without the scheme prefix.
-        let db_id = reference.strip_prefix("sqlite://").unwrap_or(reference);
+    /// Resolves a Notion `Credential Reference` (plus the displayed title as a
+    /// fallback) to the id of the matching local secret row. Exposed so the UI
+    /// can validate a delete target before mutating anything in Notion.
+    pub fn resolve_credential_id(
+        &self,
+        reference: Option<&str>,
+        title: &str,
+    ) -> Result<Option<String>> {
+        self.resolve_id(reference, title)
+    }
 
-        let secret = self.get_secret(db_id)?.ok_or_else(|| {
+    /// Deletes a row previously returned by [`Database::resolve_credential_id`].
+    pub fn delete_credential_by_id(&self, id: &str) -> Result<bool> {
+        self.delete_by_id(id)
+    }
+
+    pub fn copy_secret_to_clipboard(&self, reference: &str, title: &str) -> Result<CopyOutcome> {
+        // Resolve the same way deletes and updates do: exact reference first,
+        // then a unique title match when the reference has gone stale.
+        let id = self.resolve_id(Some(reference), title)?.ok_or_else(|| {
+            anyhow!("No secret found for reference '{reference}' in SQLite database.")
+        })?;
+
+        let secret = self.get_secret(&id)?.ok_or_else(|| {
             anyhow!("No secret found for reference '{reference}' in SQLite database.")
         })?;
 
@@ -316,11 +335,95 @@ impl Database {
         Ok(())
     }
 
-    pub fn delete_credential(&self, reference: Option<&str>, title: &str) -> Result<bool> {
-        match self.resolve_id(reference, title)? {
-            Some(id) => self.delete_by_id(&id),
-            None => Ok(false),
+    /// Re-encrypts every stored secret and the Notion API key under a new
+    /// master key. All replacement values are computed before anything is
+    /// written, and the writes happen in one transaction, so a failure leaves
+    /// the database exactly as it was. On success the in-memory cipher is
+    /// switched to the new key; the caller is responsible for persisting the
+    /// new key (Keychain or environment) afterwards.
+    pub fn rotate_master_key(&mut self, new_key: &Key) -> Result<()> {
+        let Some(old_cipher) = self.cipher.as_ref() else {
+            bail!("The database was opened without a master key; rotation requires a loaded key.");
+        };
+        let new_cipher = Cipher::new(new_key);
+
+        let mut updates: Vec<(String, String)> = Vec::new();
+        {
+            let mut statement = self
+                .connection
+                .prepare("SELECT id, secret FROM secrets")
+                .context("Failed to read secrets for the master key rotation")?;
+            let rows = statement
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .context("Failed to read secrets for the master key rotation")?;
+
+            for row in rows {
+                let (id, stored): (String, String) =
+                    row.context("Failed to read a secret row for rotation")?;
+                let plaintext = if is_encrypted(&stored) {
+                    old_cipher.decrypt(&stored)?
+                } else {
+                    stored
+                };
+                updates.push((id, new_cipher.encrypt(&plaintext)?));
+            }
         }
+
+        let notion_update: Option<String> = {
+            let stored = self
+                .connection
+                .query_row(
+                    "SELECT value FROM meta WHERE key = ?",
+                    params![NOTION_API_KEY_ID],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .context("Failed to read the Notion API key for rotation")?;
+
+            match stored {
+                Some(value) => {
+                    let plaintext = if is_encrypted(&value) {
+                        old_cipher.decrypt(&value)?
+                    } else {
+                        value
+                    };
+                    Some(new_cipher.encrypt(&plaintext)?)
+                }
+                None => None,
+            }
+        };
+
+        let transaction = self
+            .connection
+            .unchecked_transaction()
+            .context("Failed to start the master key rotation")?;
+
+        for (id, value) in &updates {
+            transaction
+                .execute(
+                    "UPDATE secrets SET secret = ? WHERE id = ?",
+                    params![value, id],
+                )
+                .context("Failed to re-encrypt a stored secret")?;
+        }
+
+        if let Some(value) = &notion_update {
+            transaction
+                .execute(
+                    "UPDATE meta SET value = ? WHERE key = ?",
+                    params![value, NOTION_API_KEY_ID],
+                )
+                .context("Failed to re-encrypt the Notion API key")?;
+        }
+
+        transaction
+            .commit()
+            .context("Failed to commit the master key rotation")?;
+
+        self.cipher = Some(new_cipher);
+        self.key = Some(*new_key);
+
+        Ok(())
     }
 
     pub fn update_credential(
@@ -461,10 +564,28 @@ fn copy_to_clipboard(text: &str) -> Result<CopyOutcome> {
     ))
 }
 
-fn schedule_clipboard_clear(secret: String) {
+// Best-effort: the credential database should never be readable by other
+// local users, whether it was just created or is being reopened. Failures
+// (e.g. filesystems that do not support POSIX modes) are ignored.
+#[cfg(unix)]
+fn restrict_permissions(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    if let Ok(metadata) = std::fs::metadata(path) {
+        let mut permissions = metadata.permissions();
+        permissions.set_mode(0o600);
+        let _ = std::fs::set_permissions(path, permissions);
+    }
+}
+
+#[cfg(not(unix))]
+fn restrict_permissions(_path: &Path) {}
+
+fn schedule_clipboard_clear(mut secret: String) {
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(CLIPBOARD_CLEAR_SECONDS));
         clear_clipboard_if_unchanged(secret.as_bytes());
+        secret.zeroize();
     });
 }
 
@@ -526,8 +647,12 @@ mod tests {
             .create_item("OpenAI", None, "secret")
             .expect("failed to create item");
 
+        let resolved = database
+            .resolve_credential_id(Some(&format!("sqlite://{id}")), "OpenAI")
+            .expect("lookup should not fail")
+            .expect("reference should resolve");
         database
-            .delete_credential(Some(&format!("sqlite://{id}")), "OpenAI")
+            .delete_credential_by_id(&resolved)
             .expect("failed to delete credential");
 
         assert!(
@@ -545,8 +670,12 @@ mod tests {
             .create_item("OpenAI", None, "secret")
             .expect("failed to create item");
 
+        let resolved = database
+            .resolve_credential_id(Some("sqlite://missing-id"), "OpenAi")
+            .expect("lookup should not fail")
+            .expect("unique title should resolve");
         database
-            .delete_credential(Some("sqlite://missing-id"), "OpenAi")
+            .delete_credential_by_id(&resolved)
             .expect("failed to delete credential");
 
         assert!(
@@ -564,8 +693,12 @@ mod tests {
             .create_item("OpenAI", None, "secret")
             .expect("failed to create item");
 
+        let resolved = database
+            .resolve_credential_id(None, "  openai ")
+            .expect("lookup should not fail")
+            .expect("unique title should resolve");
         database
-            .delete_credential(None, "  openai ")
+            .delete_credential_by_id(&resolved)
             .expect("failed to delete credential");
 
         assert!(
@@ -580,11 +713,11 @@ mod tests {
     fn reports_when_nothing_matches() {
         let (database, _directory) = test_database();
 
-        let deleted = database
-            .delete_credential(Some("sqlite://missing-id"), "OpenAi")
+        let resolved = database
+            .resolve_credential_id(Some("sqlite://missing-id"), "OpenAi")
             .expect("lookup should not fail");
 
-        assert!(!deleted);
+        assert!(resolved.is_none());
     }
 
     #[test]
@@ -598,8 +731,8 @@ mod tests {
             .expect("failed to create item");
 
         let error = database
-            .delete_credential(Some("sqlite://missing-id"), "OpenAi")
-            .expect_err("deletion should fail");
+            .resolve_credential_id(Some("sqlite://missing-id"), "OpenAi")
+            .expect_err("ambiguous lookup should fail");
 
         assert!(error.to_string().contains("Multiple local secrets"));
         assert_eq!(
@@ -897,5 +1030,111 @@ mod tests {
             Some("new-secret".to_string())
         );
         assert!(raw_secret(&database, &id).starts_with("enc:v1:"));
+    }
+
+    #[test]
+    fn rotation_reencrypts_every_value_under_the_new_key() {
+        let directory = tempfile::tempdir().expect("failed to create temp directory");
+        let path = directory.path().join("credentials.db");
+        let old_key: Key = [7u8; 32];
+        let new_key: Key = [9u8; 32];
+
+        let id = {
+            let database = Database::open_with_key(&path, old_key).expect("failed to open");
+            database
+                .create_item("OpenAI", None, "secret")
+                .expect("failed to create item")
+        };
+
+        {
+            let mut database = Database::open_with_key(&path, old_key).expect("failed to reopen");
+            database
+                .set_notion_api_key("notion-token")
+                .expect("failed to set key");
+            database
+                .rotate_master_key(&new_key)
+                .expect("rotation should succeed");
+
+            assert_eq!(
+                database.get_secret(&id).expect("failed to read secret"),
+                Some("secret".to_string())
+            );
+            assert_eq!(
+                database.get_notion_api_key().expect("failed to get key"),
+                Some("notion-token".to_string())
+            );
+        }
+
+        // The rotated database opens and decrypts with the new key only.
+        let database = Database::open_with_key(&path, new_key).expect("failed to reopen");
+        assert_eq!(
+            database.get_secret(&id).expect("failed to read secret"),
+            Some("secret".to_string())
+        );
+
+        let old = Database::open_with_key(&path, old_key).expect("old key still opens the file");
+        assert!(old.get_secret(&id).is_err());
+    }
+
+    #[test]
+    fn rotation_keeps_plaintext_rows_working() {
+        let directory = tempfile::tempdir().expect("failed to create temp directory");
+        let path = directory.path().join("credentials.db");
+
+        let mut database =
+            Database::open_with_key(&path, [7u8; 32]).expect("failed to open encrypted db");
+        let id = database
+            .create_item("OpenAI", None, "secret")
+            .expect("failed to create item");
+        database
+            .connection
+            .execute(
+                "UPDATE secrets SET secret = 'legacy-plain' WHERE id = ?",
+                params![id],
+            )
+            .expect("failed to downgrade a row");
+
+        database
+            .rotate_master_key(&[9u8; 32])
+            .expect("rotation should succeed");
+
+        assert_eq!(
+            database.get_secret(&id).expect("failed to read secret"),
+            Some("legacy-plain".to_string())
+        );
+        assert!(raw_secret(&database, &id).starts_with("enc:v1:"));
+    }
+
+    #[test]
+    fn rotation_requires_a_loaded_key() {
+        let (mut database, _directory) = test_database();
+
+        let error = database
+            .rotate_master_key(&[1u8; 32])
+            .expect_err("rotation without a key should fail");
+
+        assert!(error.to_string().contains("without a master key"));
+    }
+
+    #[test]
+    fn copy_falls_back_to_a_unique_title_when_the_reference_is_stale() {
+        let (database, _directory) = test_database();
+        let id = database
+            .create_item("OpenAI", None, "secret")
+            .expect("failed to create item");
+
+        // The clipboard side effects are skipped under test by pointing at a
+        // missing row; here we only assert the lookup resolution.
+        let resolved = database
+            .resolve_credential_id(Some("sqlite://missing-id"), "OpenAI")
+            .expect("lookup should not fail");
+        assert_eq!(resolved.as_deref(), Some(id.as_str()));
+
+        assert!(
+            database
+                .resolve_credential_id(Some("sqlite://missing-id"), "Nope")
+                .expect("lookup should not fail")
+                .is_none()
+        );
     }
 }

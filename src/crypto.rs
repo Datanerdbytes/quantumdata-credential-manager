@@ -1,5 +1,4 @@
 use std::env;
-use std::process::Command;
 
 use aes_gcm::{
     Aes256Gcm, Nonce,
@@ -94,6 +93,34 @@ pub fn load_master_key() -> Result<Key> {
     }
 }
 
+/// Generates a fresh 32-byte master key.
+pub fn generate_master_key() -> Key {
+    Aes256Gcm::generate_key(&mut OsRng).into()
+}
+
+/// Persists a master key so the app can load it again on the next launch.
+/// Supported only where a system keystore exists (macOS Keychain); elsewhere
+/// the key must be supplied through {MASTER_KEY_ENV}.
+///
+/// This REPLACES any key already stored for this service and account. Callers
+/// must hold the previous key in memory before overwriting it, or a failed
+/// subsequent step leaves the stored key unable to open the database.
+pub fn store_master_key(key: &Key) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        store_keychain_key(key)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = key;
+        bail!(
+            "Storing a master key requires the macOS Keychain. \
+             On this platform the key must be provided via {MASTER_KEY_ENV}."
+        )
+    }
+}
+
 fn key_from_env() -> Result<Option<Key>> {
     match env::var(MASTER_KEY_ENV) {
         Ok(value) if !value.trim().is_empty() => decode_key(value.trim()).map(Some),
@@ -114,63 +141,53 @@ fn decode_key(encoded: &str) -> Result<Key> {
     })
 }
 
+/// The keychain item stores the base64-encoded key, so keychain bytes are
+/// decoded as UTF-8 before the base64 layer.
+#[cfg(target_os = "macos")]
+fn decode_key_bytes(bytes: &[u8]) -> Result<Key> {
+    let encoded = String::from_utf8(bytes.to_vec())
+        .context("Keychain returned a non UTF-8 encryption key")?;
+    decode_key(encoded.trim())
+}
+
 #[cfg(target_os = "macos")]
 fn load_keychain_key() -> Result<Key> {
     if let Some(key) = read_keychain_key()? {
         return Ok(key);
     }
 
-    let key = Aes256Gcm::generate_key(&mut OsRng);
-    let encoded = STANDARD.encode(key);
-    let status = Command::new("security")
-        .args([
-            "add-generic-password",
-            "-U",
-            "-s",
-            KEYCHAIN_SERVICE,
-            "-a",
-            KEYCHAIN_ACCOUNT,
-            "-w",
-            &encoded,
-        ])
-        .status()
-        .context("Failed to run the macOS security tool")?;
-
-    if !status.success() {
-        bail!(
-            "Failed to store the encryption key in the macOS Keychain. \
-             Grant the terminal access or set {MASTER_KEY_ENV}."
-        );
-    }
-
-    let key: Key = key
-        .as_slice()
-        .try_into()
-        .expect("generated key is 32 bytes");
+    let key = generate_master_key();
+    store_keychain_key(&key)?;
     Ok(key)
+}
+
+// Keychain access goes through the Security framework instead of the
+// `security` CLI so the key never appears in a process argument list.
+#[cfg(target_os = "macos")]
+fn store_keychain_key(key: &Key) -> Result<()> {
+    let encoded = STANDARD.encode(key);
+    security_framework::passwords::set_generic_password(
+        KEYCHAIN_SERVICE,
+        KEYCHAIN_ACCOUNT,
+        encoded.as_bytes(),
+    )
+    .map_err(|error| {
+        anyhow!(
+            "Failed to store the encryption key in the macOS Keychain: {error}. \
+             Grant the terminal access or set {MASTER_KEY_ENV}."
+        )
+    })
 }
 
 #[cfg(target_os = "macos")]
 fn read_keychain_key() -> Result<Option<Key>> {
-    let output = Command::new("security")
-        .args([
-            "find-generic-password",
-            "-s",
-            KEYCHAIN_SERVICE,
-            "-a",
-            KEYCHAIN_ACCOUNT,
-            "-w",
-        ])
-        .output()
-        .context("Failed to run the macOS security tool")?;
-
-    if !output.status.success() {
-        return Ok(None);
+    match security_framework::passwords::get_generic_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT) {
+        Ok(bytes) => decode_key_bytes(&bytes).map(Some),
+        // Any keychain error (missing item, locked keychain, denied access) is
+        // treated as "no key available"; a missing item then takes the
+        // generate-and-store path, and anything else surfaces on the store.
+        Err(_) => Ok(None),
     }
-
-    let encoded =
-        String::from_utf8(output.stdout).context("Keychain returned a non UTF-8 encryption key")?;
-    decode_key(encoded.trim()).map(Some)
 }
 
 #[cfg(test)]

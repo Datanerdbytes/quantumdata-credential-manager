@@ -27,8 +27,9 @@ use crate::models::Credential;
 use crate::notion::{NewCredential, archive_credential, create_credential, update_credential};
 use crate::rotation::{self, RotationAlert};
 use crate::secrets::{CLIPBOARD_CLEAR_SECONDS, CopyOutcome, Database, SecretItem};
+use zeroize::Zeroize;
 
-const MENU_ITEMS: [&str; 11] = [
+const MENU_ITEMS: [&str; 12] = [
     "Add Credential",
     "Import .env File",
     "Search / Retrieve Credential",
@@ -36,6 +37,7 @@ const MENU_ITEMS: [&str; 11] = [
     "Update Credential",
     "Register Existing Credential",
     "Rotate Credential",
+    "Rotate Master Key",
     "Store Notion API Key",
     "Delete Notion API Key",
     "Delete Credential",
@@ -122,6 +124,7 @@ enum Screen {
     Register,
     Rotate,
     RotateSecret,
+    RotateMasterKey,
     SetNotionApiKey,
     DeleteNotionApiKey,
     DeleteCredential,
@@ -147,6 +150,7 @@ impl Screen {
             Screen::Register => "REGISTER CREDENTIAL",
             Screen::Rotate => "ROTATE CREDENTIAL",
             Screen::RotateSecret => "ROTATE CREDENTIAL · NEW SECRET",
+            Screen::RotateMasterKey => "ROTATE MASTER KEY",
             Screen::SetNotionApiKey => "STORE NOTION API KEY",
             Screen::DeleteNotionApiKey => "DELETE NOTION API KEY",
             Screen::DeleteCredential => "DELETE CREDENTIAL",
@@ -186,6 +190,9 @@ impl Screen {
             Screen::RotateSecret => {
                 "Type the new API secret (hidden) · Enter rotates · Esc to go back"
             }
+            Screen::RotateMasterKey => {
+                "Type ROTATE to confirm · Enter rotates the key · Esc to go back"
+            }
             Screen::SetNotionApiKey => "Type to edit · Enter to save · Esc to go back",
             Screen::DeleteNotionApiKey => {
                 "Type DELETE to confirm · Enter to delete · Esc to go back"
@@ -202,6 +209,7 @@ impl Screen {
                 | Screen::Search
                 | Screen::UpdateDetails
                 | Screen::Register
+                | Screen::RotateMasterKey
                 | Screen::SetNotionApiKey
                 | Screen::DeleteNotionApiKey
         )
@@ -516,14 +524,13 @@ impl Dashboard {
                 index,
                 status,
             } => {
-                if let Some(name) = name {
-                    if let Some(position) = self
+                if let Some(name) = name
+                    && let Some(position) = self
                         .credentials
                         .iter()
                         .position(|credential| credential.name == name)
-                    {
-                        self.selected_credential = position;
-                    }
+                {
+                    self.selected_credential = position;
                 }
                 if let Some(index) = index {
                     self.selected_credential = index.min(self.credentials.len().saturating_sub(1));
@@ -593,11 +600,14 @@ impl Dashboard {
             "display notification \"{body}\" with title \"QuantumData\" subtitle \"Credential rotation\""
         );
 
+        // Wait for osascript so the child is reaped, and only record the
+        // fingerprint when the notification was actually delivered.
         if Command::new("osascript")
             .arg("-e")
             .arg(script)
-            .spawn()
-            .is_ok()
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false)
         {
             let _ = self.database.set_meta(ROTATION_NOTICE_META, &fingerprint);
         }
@@ -609,7 +619,7 @@ impl Dashboard {
         self.form = match screen {
             Screen::Add => {
                 self.add_choice = 0;
-                self.secret_input.clear();
+                self.secret_input.zeroize();
                 self.items.clear();
                 self.item_selected = 0;
                 Form::new(&[])
@@ -623,12 +633,13 @@ impl Dashboard {
             }
             Screen::Search => Form::new(&["Query"]),
             Screen::Update => {
-                self.secret_input.clear();
+                self.secret_input.zeroize();
                 Form::new(&[])
             }
             Screen::UpdateDetails => Form::new(&UPDATE_FIELDS),
             Screen::UpdateSecret => Form::new(&[]),
             Screen::Register => Form::new(&["Existing credential", "Notion name"]),
+            Screen::RotateMasterKey => Form::new(&["Type ROTATE to confirm"]),
             Screen::SetNotionApiKey => Form::new(&["Notion API Key"]),
             Screen::DeleteNotionApiKey => Form::new(&["Type DELETE to confirm"]),
             _ => Form::new(&[]),
@@ -653,7 +664,7 @@ impl Dashboard {
     fn back_to_menu(&mut self) {
         self.screen = Screen::Menu;
         self.form = Form::new(&[]);
-        self.secret_input.clear();
+        self.secret_input.zeroize();
         self.items.clear();
         self.result_lines.clear();
     }
@@ -785,14 +796,14 @@ impl Dashboard {
             Ok(id) => id,
             Err(error) => {
                 self.screen = Screen::AddSecret;
-                secret.clear();
+                secret.zeroize();
                 drop(secret);
                 self.status =
                     format!("Credential creation failed. No Notion entry was created. ({error:#})");
                 return;
             }
         };
-        secret.clear();
+        secret.zeroize();
         drop(secret);
 
         // Use sqlite://<id> as the reference format for SQLite-stored credentials
@@ -870,12 +881,11 @@ impl Dashboard {
             self.form.fields[7].1 = last_rotated.format("%Y-%m-%d").to_string();
         }
 
-        if self.form.value(8).trim().is_empty() {
-            if let Some(frequency) = rotation::parse_frequency(self.form.value(6)) {
-                if let Some(next) = rotation::add_frequency(last_rotated, frequency) {
-                    self.form.fields[8].1 = next.format("%Y-%m-%d").to_string();
-                }
-            }
+        if self.form.value(8).trim().is_empty()
+            && let Some(frequency) = rotation::parse_frequency(self.form.value(6))
+            && let Some(next) = rotation::add_frequency(last_rotated, frequency)
+        {
+            self.form.fields[8].1 = next.format("%Y-%m-%d").to_string();
         }
     }
 
@@ -931,6 +941,9 @@ impl Dashboard {
             new_secret.as_deref(),
         );
 
+        let mut new_secret = new_secret;
+        new_secret.zeroize();
+
         let status = match (local, new_secret.is_some()) {
             (Ok(true), true) => {
                 format!("Updated '{name}' in Notion and replaced the local secret.")
@@ -950,7 +963,7 @@ impl Dashboard {
     fn refresh_update_screen(&mut self, name: &str, status: String) {
         self.screen = Screen::Update;
         self.form = Form::new(&[]);
-        self.secret_input.clear();
+        self.secret_input.zeroize();
 
         // Loading resets the selection, so restore it by name once the list arrives.
         self.start_load(LoadRequest::Refresh {
@@ -976,6 +989,8 @@ impl Dashboard {
             &name,
             Some(&new_secret),
         );
+        let mut new_secret = new_secret;
+        new_secret.zeroize();
 
         let notion = match page_id.as_deref() {
             Some(page_id) => update_credential(page_id, &metadata, &self.database),
@@ -1017,7 +1032,7 @@ impl Dashboard {
 
         self.screen = Screen::Rotate;
         self.form = Form::new(&[]);
-        self.secret_input.clear();
+        self.secret_input.zeroize();
         self.start_load(LoadRequest::Refresh {
             name: Some(name),
             index: None,
@@ -1042,7 +1057,10 @@ impl Dashboard {
             return;
         };
 
-        match self.database.copy_secret_to_clipboard(reference) {
+        match self
+            .database
+            .copy_secret_to_clipboard(reference, &credential.name)
+        {
             Ok(CopyOutcome::Clipboard) => {
                 self.status = format!(
                     "Secret copied to clipboard. It will be cleared in {CLIPBOARD_CLEAR_SECONDS} seconds."
@@ -1105,7 +1123,7 @@ impl Dashboard {
 
                 for index in [7, 8] {
                     let value = self.form.value(index).trim();
-                    if !value.is_empty() && !is_date_like(value) {
+                    if !value.is_empty() && !is_valid_form_date(value) {
                         self.status = format!("{} must use YYYY-MM-DD format.", ADD_FIELDS[index]);
                         return;
                     }
@@ -1179,7 +1197,7 @@ impl Dashboard {
                 let index = self.selected_credential.min(self.credentials.len() - 1);
                 self.selected_credential = index;
                 self.form = update_form(&self.credentials[index]);
-                self.secret_input.clear();
+                self.secret_input.zeroize();
                 self.screen = Screen::UpdateDetails;
                 self.status = Screen::UpdateDetails.hint().to_string();
             }
@@ -1193,14 +1211,14 @@ impl Dashboard {
 
                 for index in [8, 9] {
                     let value = self.form.value(index).trim();
-                    if !value.is_empty() && !is_date_like(value) {
+                    if !value.is_empty() && !is_valid_form_date(value) {
                         self.status =
                             format!("{} must use YYYY-MM-DD format.", UPDATE_FIELDS[index]);
                         return;
                     }
                 }
 
-                self.secret_input.clear();
+                self.secret_input.zeroize();
                 self.screen = Screen::UpdateSecret;
                 self.status = Screen::UpdateSecret.hint().to_string();
             }
@@ -1220,7 +1238,7 @@ impl Dashboard {
 
                 let metadata = self.credential_from_update_form();
                 let new_secret = optional_value(&self.secret_input);
-                self.secret_input.clear();
+                self.secret_input.zeroize();
                 self.pending_action = Some(PendingAction::UpdateCredential {
                     page_id,
                     metadata,
@@ -1248,7 +1266,7 @@ impl Dashboard {
                 }
                 let index = self.selected_credential.min(self.credentials.len() - 1);
                 self.selected_credential = index;
-                self.secret_input.clear();
+                self.secret_input.zeroize();
                 self.screen = Screen::RotateSecret;
                 self.status = Screen::RotateSecret.hint().to_string();
             }
@@ -1304,6 +1322,54 @@ impl Dashboard {
                 });
                 self.status = format!("Rotating '{name}' and advancing its rotation dates…");
             }
+            Screen::RotateMasterKey => {
+                let confirmation = self.form.value(0).trim();
+                if confirmation.to_uppercase() != "ROTATE" {
+                    self.status = "Type ROTATE to confirm master key rotation.".to_string();
+                    return;
+                }
+
+                if master_key_from_env() {
+                    self.status = "The master key comes from QUANTUMDATA_MASTER_KEY, so it cannot be rotated here. Change that variable and re-encrypt the database manually.".to_string();
+                    return;
+                }
+
+                // Refuse before anything is stored: rotating on a keyless
+                // database would overwrite the Keychain key with no way to
+                // restore it afterwards.
+                let Some(old_key) = self.database.key() else {
+                    self.status =
+                        "The database was opened without a master key; rotation is unavailable."
+                            .to_string();
+                    return;
+                };
+
+                let new_key = crate::crypto::generate_master_key();
+
+                // Store the new key first: if the database rotation then fails,
+                // the (unchanged) database still opens because the old key can
+                // be restored. The reverse order would risk a database sealed
+                // under a key the keychain does not hold.
+                if let Err(error) = crate::crypto::store_master_key(&new_key) {
+                    self.status =
+                        format!("Master key rotation failed before anything changed: {error:#}");
+                    return;
+                }
+
+                match self.database.rotate_master_key(&new_key) {
+                    Ok(()) => {
+                        self.back_to_menu();
+                        self.status =
+                            "Master key rotated. Every stored secret was re-encrypted.".to_string();
+                    }
+                    Err(error) => {
+                        let _ = crate::crypto::store_master_key(&old_key);
+                        self.status = format!(
+                            "Master key rotation failed and the database was left unchanged: {error:#}"
+                        );
+                    }
+                }
+            }
             Screen::SetNotionApiKey => {
                 let key = self.form.value(0).trim();
                 if key.is_empty() {
@@ -1345,36 +1411,60 @@ impl Dashboard {
                 let page_id = self.credentials[index].id.clone();
                 let reference = self.credentials[index].credential_reference.clone();
                 let name = self.credentials[index].name.clone();
-                let archived = page_id.is_some();
 
-                if let Some(page_id) = page_id.as_deref() {
-                    if let Err(error) = archive_credential(page_id, &self.database) {
-                        self.status = format!("Failed to delete '{name}' from Notion: {error:#}");
+                // Resolve the local secret BEFORE archiving the Notion page.
+                // Archiving is irreversible from this UI — once the page is
+                // gone from the list, a failed local delete would leave an
+                // orphaned secret with no way to reach it.
+                let local_id = match self
+                    .database
+                    .resolve_credential_id(reference.as_deref(), &name)
+                {
+                    Ok(id) => id,
+                    Err(error) => {
+                        self.status = format!("Cannot delete '{name}': {error:#}");
                         return;
                     }
+                };
+
+                let archived = page_id.is_some();
+                if let Some(page_id) = page_id.as_deref()
+                    && let Err(error) = archive_credential(page_id, &self.database)
+                {
+                    self.status = format!("Failed to delete '{name}' from Notion: {error:#}");
+                    return;
                 }
 
-                let (status, refresh) = match self
-                    .database
-                    .delete_credential(reference.as_deref(), &name)
-                {
-                    Ok(true) if archived => (
-                        format!("Deleted '{name}' from Notion and the local database."),
-                        true,
-                    ),
-                    Ok(true) => (format!("Deleted '{name}' from the local database."), true),
-                    Ok(false) if archived => (
+                let (status, refresh) = match local_id {
+                    Some(id) => match self.database.delete_credential_by_id(&id) {
+                        Ok(true) if archived => (
+                            format!("Deleted '{name}' from Notion and the local database."),
+                            true,
+                        ),
+                        Ok(true) => (format!("Deleted '{name}' from the local database."), true),
+                        Ok(false) if archived => (
+                            format!(
+                                "Removed '{name}' from Notion, but the local secret could not be found."
+                            ),
+                            true,
+                        ),
+                        Ok(false) => (
+                            format!("The local secret for '{name}' could not be found."),
+                            false,
+                        ),
+                        Err(error) if archived => (
+                            format!(
+                                "Removed '{name}' from Notion, but failed to delete the local secret: {error:#}"
+                            ),
+                            true,
+                        ),
+                        Err(error) => (format!("Failed to delete '{name}': {error:#}"), false),
+                    },
+                    None if archived => (
                         format!("Deleted '{name}' from Notion. No local secret was stored."),
                         true,
                     ),
-                    Ok(false) => (format!("No local secret found for '{name}'."), false),
-                    Err(error) if archived => (
-                        format!(
-                            "Removed '{name}' from Notion, but failed to delete the local secret: {error:#}"
-                        ),
-                        true,
-                    ),
-                    Err(error) => (format!("Failed to delete '{name}': {error:#}"), false),
+                    None => (format!("No local secret found for '{name}'."), false),
                 };
 
                 if refresh {
@@ -1407,7 +1497,7 @@ impl Dashboard {
                     self.status = self.screen.hint().to_string();
                 }
                 Screen::AddSecret => {
-                    self.secret_input.clear();
+                    self.secret_input.zeroize();
                     self.screen = Screen::AddDetails;
                     self.status = "Secret entry cancelled. The secret was discarded.".to_string();
                 }
@@ -1417,23 +1507,23 @@ impl Dashboard {
                     self.status = Screen::AddDetails.hint().to_string();
                 }
                 Screen::UpdateSecret => {
-                    self.secret_input.clear();
+                    self.secret_input.zeroize();
                     self.screen = Screen::UpdateDetails;
                     self.status =
                         "Secret entry cancelled. The current secret was kept.".to_string();
                 }
                 Screen::RotateSecret => {
-                    self.secret_input.clear();
+                    self.secret_input.zeroize();
                     self.screen = Screen::Rotate;
                     self.status = "Rotation cancelled. The current secret was kept.".to_string();
                 }
                 Screen::UpdateDetails => {
-                    self.secret_input.clear();
+                    self.secret_input.zeroize();
                     self.screen = Screen::Update;
                     self.status = Screen::Update.hint().to_string();
                 }
                 Screen::AddDetails => {
-                    self.secret_input.clear();
+                    self.secret_input.zeroize();
                     self.screen = Screen::Add;
                     self.status = Screen::Add.hint().to_string();
                 }
@@ -1503,11 +1593,15 @@ impl Dashboard {
                         self.search_selected = 0;
                     }
                 } else if self.screen == Screen::List && (character == 'r' || character == 'R') {
-                    self.start_load(LoadRequest::Refresh {
-                        name: None,
-                        index: None,
-                        status: String::new(),
-                    });
+                    if self.pending_load.is_some() {
+                        self.status = "A refresh is already in progress.".to_string();
+                    } else {
+                        self.start_load(LoadRequest::Refresh {
+                            name: None,
+                            index: None,
+                            status: String::new(),
+                        });
+                    }
                 } else if self.screen == Screen::Details && (character == 'c' || character == 'C') {
                     self.pending_action = Some(PendingAction::CopySecret);
                 } else if character == 'q' || character == 'Q' {
@@ -1540,9 +1634,10 @@ impl Dashboard {
                     4 => Screen::Update,
                     5 => Screen::Register,
                     6 => Screen::Rotate,
-                    7 => Screen::SetNotionApiKey,
-                    8 => Screen::DeleteNotionApiKey,
-                    9 => Screen::DeleteCredential,
+                    7 => Screen::RotateMasterKey,
+                    8 => Screen::SetNotionApiKey,
+                    9 => Screen::DeleteNotionApiKey,
+                    10 => Screen::DeleteCredential,
                     _ => return true,
                 };
                 self.open(screen);
@@ -1673,6 +1768,11 @@ impl Dashboard {
                 );
             }
             Screen::RotateSecret => self.render_rotate_secret(frame, layout[1]),
+            Screen::RotateMasterKey => self.render_form(
+                frame,
+                layout[1],
+                "Generates a new 32-byte master key, re-encrypts every stored secret, and replaces the Keychain entry. The old key is discarded.",
+            ),
             Screen::DeleteCredential => {
                 let items = credential_items(&self.credentials);
                 render_selectable_list(
@@ -2116,29 +2216,65 @@ impl Dashboard {
     }
 }
 
+// Restores the terminal even if the app panics mid-TUI; without this a panic
+// would leave the terminal in raw mode on the alternate screen.
+fn install_panic_hook() {
+    let original_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = disable_raw_mode();
+        let _ = execute!(io::stdout(), LeaveAlternateScreen);
+        original_hook(info);
+    }));
+}
+
+fn restore_terminal(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    disable_raw_mode()?;
+    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    terminal.show_cursor()?;
+    Ok(())
+}
+
+fn run_dashboard(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    database: Database,
+) -> Result<(), Box<dyn std::error::Error>> {
+    terminal.hide_cursor()?;
+    show_splash(terminal)?;
+    show_dashboard(terminal, database)
+}
+
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+    // Load configuration and the master key before touching the terminal so
+    // early failures never leave raw mode enabled.
     let settings = crate::config::Settings::load()?;
     let master_key = crate::crypto::load_master_key()?;
     let database = Database::open_with_key(&settings.db_path, master_key)?;
 
+    install_panic_hook();
     enable_raw_mode()?;
 
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    let terminal = (|| -> io::Result<Terminal<CrosstermBackend<io::Stdout>>> {
+        let mut stdout = io::stdout();
+        execute!(stdout, EnterAlternateScreen)?;
+        Terminal::new(CrosstermBackend::new(stdout))
+    })();
 
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
+    let mut terminal = match terminal {
+        Ok(terminal) => terminal,
+        Err(error) => {
+            let _ = disable_raw_mode();
+            return Err(error.into());
+        }
+    };
 
-    terminal.hide_cursor()?;
-    show_splash(&mut terminal)?;
+    let result = run_dashboard(&mut terminal, database);
+    let restored = restore_terminal(&mut terminal);
 
-    let result = show_dashboard(&mut terminal, database);
-
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    terminal.show_cursor()?;
-
-    result
+    result?;
+    restored?;
+    Ok(())
 }
 
 fn show_splash(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result<()> {
@@ -2282,20 +2418,19 @@ fn show_dashboard(
             Duration::from_millis(250)
         };
 
-        if event::poll(timeout)? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind != KeyEventKind::Release {
-                    if dashboard.handle_key(key.code) {
-                        break;
-                    }
+        if event::poll(timeout)?
+            && let Event::Key(key) = event::read()?
+            && key.kind != KeyEventKind::Release
+        {
+            if dashboard.handle_key(key.code) {
+                break;
+            }
 
-                    if let Some(action) = dashboard.take_pending_action() {
-                        suspend_tui(terminal)?;
-                        dashboard.perform_action(action);
-                        resume_tui(terminal)?;
-                        terminal.draw(|frame| dashboard.render(frame))?;
-                    }
-                }
+            if let Some(action) = dashboard.take_pending_action() {
+                suspend_tui(terminal)?;
+                dashboard.perform_action(action);
+                resume_tui(terminal)?;
+                terminal.draw(|frame| dashboard.render(frame))?;
             }
         }
 
@@ -2325,10 +2460,10 @@ fn credential_matches(credential: &Credential, query: &str) -> bool {
 }
 
 fn expand_tilde(path: &str) -> PathBuf {
-    if let Some(rest) = path.strip_prefix("~/") {
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home).join(rest);
-        }
+    if let Some(rest) = path.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return PathBuf::from(home).join(rest);
     }
 
     PathBuf::from(path)
@@ -2567,20 +2702,31 @@ fn optional_value(value: &str) -> Option<String> {
     }
 }
 
-fn is_date_like(value: &str) -> bool {
+/// True when QUANTUMDATA_MASTER_KEY is set to a non-empty value; in that mode
+/// the key lives outside the Keychain and cannot be rotated in-app.
+fn master_key_from_env() -> bool {
+    std::env::var("QUANTUMDATA_MASTER_KEY")
+        .map(|value| !value.trim().is_empty())
+        .unwrap_or(false)
+}
+
+/// Form dates must be a canonical `YYYY-MM-DD` (chrono would also accept
+/// `2026-1-1`, which Notion then rejects) or a full RFC 3339 timestamp.
+fn is_valid_form_date(value: &str) -> bool {
     let bytes = value.as_bytes();
-
-    if bytes.len() < 10 {
-        return false;
-    }
-
-    let date_is_shaped = bytes[4] == b'-'
+    let canonical_date = bytes.len() == 10
+        && bytes[4] == b'-'
         && bytes[7] == b'-'
         && bytes[..4].iter().all(u8::is_ascii_digit)
         && bytes[5..7].iter().all(u8::is_ascii_digit)
         && bytes[8..10].iter().all(u8::is_ascii_digit);
 
-    date_is_shaped && (bytes.len() == 10 || bytes[10] == b'T')
+    if canonical_date {
+        // Rejects shaped-but-impossible dates such as 2026-99-99.
+        return rotation::parse_due_date(value).is_some();
+    }
+
+    chrono::DateTime::parse_from_rfc3339(value).is_ok()
 }
 
 fn truncate(value: &str, max: usize) -> String {
@@ -2992,12 +3138,14 @@ mod tests {
     }
 
     #[test]
-    fn date_validation_accepts_iso_shapes_only() {
-        assert!(is_date_like("2026-01-01"));
-        assert!(is_date_like("2026-01-01T10:00:00Z"));
-        assert!(!is_date_like("01/02/2026"));
-        assert!(!is_date_like("2026-1-1"));
-        assert!(!is_date_like("2026-01-01 10:00"));
+    fn date_validation_rejects_impossible_dates() {
+        assert!(is_valid_form_date("2026-01-01"));
+        assert!(is_valid_form_date("2026-01-01T10:00:00Z"));
+        assert!(!is_valid_form_date("2026-99-99"));
+        assert!(!is_valid_form_date("2026-1-1"));
+        assert!(!is_valid_form_date("2026-01-01Tgarbage"));
+        assert!(!is_valid_form_date("01/02/2026"));
+        assert!(!is_valid_form_date("2026-01-01 10:00"));
     }
 
     #[test]
@@ -3009,6 +3157,17 @@ mod tests {
 
         assert_eq!(dashboard.screen, Screen::AddDetails);
         assert_eq!(dashboard.status, "Last Rotated must use YYYY-MM-DD format.");
+
+        let mut dashboard = filled_dashboard();
+        dashboard.form.fields[8].1 = "2026-99-99".into();
+
+        dashboard.submit();
+
+        assert_eq!(dashboard.screen, Screen::AddDetails);
+        assert_eq!(
+            dashboard.status,
+            "Next Rotation Due must use YYYY-MM-DD format."
+        );
     }
 
     #[test]
@@ -3329,6 +3488,83 @@ mod tests {
     fn escapes_notification_text_for_applescript() {
         assert_eq!(applescript_escape("a \"b\" \\ c"), "a \\\"b\\\" \\\\ c");
         assert_eq!(applescript_escape("line\nbreak"), "line break");
+    }
+
+    #[test]
+    fn menu_selects_the_rotate_master_key_screen() {
+        let (database, _file) = test_database();
+        let mut dashboard = Dashboard::new(database);
+        dashboard.selected = 7;
+
+        dashboard.handle_key(KeyCode::Enter);
+
+        assert_eq!(dashboard.screen, Screen::RotateMasterKey);
+        assert_eq!(dashboard.form.value(0), "");
+    }
+
+    #[test]
+    fn master_key_rotation_requires_typing_rotate() {
+        let (database, _file) = test_database();
+        let mut dashboard = Dashboard::new(database);
+        dashboard.open(Screen::RotateMasterKey);
+        dashboard.form.fields[0].1 = "no".into();
+
+        dashboard.submit();
+
+        assert_eq!(dashboard.screen, Screen::RotateMasterKey);
+        assert_eq!(
+            dashboard.status,
+            "Type ROTATE to confirm master key rotation."
+        );
+        assert!(dashboard.pending_action.is_none());
+    }
+
+    // Hermetic by construction: this test database is opened WITHOUT a master
+    // key, so the rotation flow must refuse before any Keychain access. The
+    // guard is what keeps a mistaken rotation from overwriting the stored key.
+    #[test]
+    fn master_key_rotation_refuses_a_keyless_database_before_touching_the_keychain() {
+        let (database, _file) = test_database();
+        let mut dashboard = Dashboard::new(database);
+        dashboard.open(Screen::RotateMasterKey);
+        dashboard.form.fields[0].1 = "ROTATE".into();
+
+        dashboard.submit();
+
+        assert_eq!(dashboard.screen, Screen::RotateMasterKey);
+        assert!(
+            dashboard.status.contains("without a master key"),
+            "unexpected status: {}",
+            dashboard.status
+        );
+        assert!(dashboard.pending_action.is_none());
+    }
+
+    #[test]
+    fn delete_refuses_ambiguous_local_secrets_before_touching_notion() {
+        let (database, _file) = test_database();
+        database
+            .create_item("OpenAI", None, "one")
+            .expect("failed to create item");
+        database
+            .create_item("OpenAI", None, "two")
+            .expect("failed to create item");
+
+        let mut dashboard = Dashboard::new(database);
+        dashboard.screen = Screen::DeleteCredential;
+        dashboard.credentials = vec![sample_credential()];
+
+        dashboard.submit();
+
+        // The resolution failure must win over the Notion archive attempt; a
+        // Notion error here would mean the page was archived despite the
+        // ambiguous local delete.
+        assert!(
+            dashboard.status.starts_with("Cannot delete"),
+            "unexpected status: {}",
+            dashboard.status
+        );
+        assert!(dashboard.status.contains("Multiple local secrets"));
     }
 
     #[test]

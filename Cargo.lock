@@ -1513,11 +1513,13 @@ dependencies = [
  "ratatui",
  "reqwest",
  "rusqlite",
+ "security-framework",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
