@@ -1,15 +1,19 @@
-version: "3.8"
-
 services:
-  notion-api-credential-manager:
+  api-manager:
     build: .
-    container_name: notion-api-credential-manager
+    container_name: api-manager
     stdin_open: true
     tty: true
     environment:
       - NOTION_DATA_SOURCE_ID=${NOTION_DATA_SOURCE_ID}
-      - DB_PATH=/app/credentials.db
+      - DB_PATH=/app/data/credentials.db
+      # Required: containers have no macOS Keychain, so the encryption key
+      # must be supplied. Generate one with `openssl rand -base64 32` and put
+      # it in the shell environment or a compose .env file. Never commit it.
+      - QUANTUMDATA_MASTER_KEY=${QUANTUMDATA_MASTER_KEY}
     volumes:
-      - ./credentials.db:/app/credentials.db
-    # Clipboard (pbcopy) won't work inside the container.
-    # Everything else (list, create, retrieve, copy-to-clipboard is macOS-only) works normally.
+      # Mount the data directory (not a single file) so SQLite can create its
+      # journal files next to the database.
+      - ./data:/app/data
+    # Clipboard (pbcopy) is macOS-only and unavailable inside the container.
+    # Copying fails unless QUANTUMDATA_ALLOW_STDOUT_SECRET=1 is also set.

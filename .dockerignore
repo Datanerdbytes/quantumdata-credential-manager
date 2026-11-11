@@ -1,12 +1,10 @@
 target/
 credentials.db
 *.db
+data/
 .env
 .git/
 .gitignore
-add-credential-report.md
-onepassword-retrieval-report.md
+.github/
 README.md
-pyproject.toml
-.python-version
-**/target/
+docs/
