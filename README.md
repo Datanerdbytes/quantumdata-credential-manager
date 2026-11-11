@@ -19,8 +19,9 @@ Notion stores the inventory — name, purpose, owner, environment, rotation date
 - **Encrypted at rest** — secret values and the Notion token are sealed with AES-256-GCM. The master key is generated once and stored in the macOS Keychain; plaintext databases are migrated automatically at startup, and any plaintext row written afterwards is re-encrypted on the next start.
 - **Rotation reminders** — credentials whose `Next Rotation Due` date falls within 7 days appear in a banner on the menu and trigger one aggregated macOS notification per day.
 - **Rotate credentials** — replace a secret, advance `Last Rotated` to today, and derive the next due date from `Rotation Frequency` in one flow.
+- **Rotate the master key** — generates a fresh 32-byte key, re-encrypts every stored secret in one transaction, and replaces the Keychain entry.
 - **Add credentials** — create a secret in SQLite and register the metadata in Notion, or link an existing local secret to a new Notion entry.
-- **Search and inspect** — filter by name, service, username, owner, environment, repository, or environment variable, then open a detail view that shows metadata only, never the secret.
+- **Search and inspect** — filter by name, owner, environment, repository, or environment variable, then open a detail view that shows metadata only, never the secret.
 - **Update credentials** — edit every Notion metadata field from a prefilled form and optionally replace the secret stored in SQLite.
 - **Delete credentials** — archives the Notion page and removes the matching local secret. Falls back to a unique title match when the stored reference is stale.
 - **Notion API key management** — store or delete the Notion integration token from inside the app.
@@ -101,7 +102,7 @@ What the importer does:
                                 └──────────────────────┘
 ```
 
-Each Notion entry stores a `Credential Reference` such as `sqlite://<uuid>`. The app resolves that reference to a row in the `secrets` table. Secrets are never written to Notion.
+Each Notion entry stores a `Credential Reference` such as `sqlite://<uuid>`. The app resolves that reference to a row in the `secrets` table, falling back to a unique title match when the reference has gone stale. Secrets are never written to Notion.
 
 Sensitive columns are stored as `enc:v1:<base64(nonce||ciphertext)>`. The app derives an AES-256-GCM cipher from the 32-byte master key in the Keychain, decrypts on read, and encrypts on write. On startup it re-encrypts any plaintext secret or Notion token inside a transaction and writes the `encryption=v1` marker to `meta`. The check runs on every open rather than once, so a plaintext row written by an older build is healed the next time the app starts.
 
@@ -243,7 +244,7 @@ For Linux, containers, or scripted runs where the Keychain is unavailable, expor
 export QUANTUMDATA_MASTER_KEY="$(openssl rand -base64 32)"
 ```
 
-Store that value securely (for example in a secret manager) — without it the encrypted database cannot be opened. Do not put it in a committed `.env` file.
+This is **required** inside Docker: the container has no macOS Keychain, so the app cannot start without it. Pass it at runtime with `docker run -e QUANTUMDATA_MASTER_KEY=...` or through `docker-compose.yml`, which forwards it from your environment. Generate one with `openssl rand -base64 32` and store it in a secret manager — without it the encrypted database cannot be opened. Do not put it in a committed `.env` file.
 
 ### Store the token and verify the connection
 
@@ -328,23 +329,22 @@ Dates must use `YYYY-MM-DD` (an ISO timestamp such as `2026-01-01T10:00:00Z` is 
   - *Create a new credential* — enter metadata, then the secret. The app creates the SQLite row first, then the Notion page.
   - *Use an existing credential* — pick a secret already in SQLite and register new metadata in Notion. This is the working path; the standalone **Register Existing Credential** menu entry is still a placeholder.
 - **Import .env File** — enter a path (for example `~/project/.env`) plus optional environment, owner, repository, and rotation frequency. The app imports every valid `KEY=VALUE` line: the secret goes to SQLite titled with the variable name, and the metadata is registered in Notion. Blank values, invalid variable names, file duplicates, and entries already registered in Notion are skipped. If a local secret with the same title exists but has no Notion entry, the importer links it instead of creating a duplicate, so re-running after fixing an error resumes where it stopped. Notion failures are reported per key without stopping the rest.
-- **Search / Retrieve Credential** — filter as you type across name, service, username, owner, environment, repository, and environment variable. Open details, press `c` to copy.
+- **Search / Retrieve Credential** — filter as you type across name, owner, environment, repository, and environment variable. Open details, press `c` to copy.
 - **List Credentials** — browse everything in Notion; press `r` to refresh.
 - **Update Credential** — choose an entry, edit the prefilled metadata, then optionally type a replacement secret. Leave the secret field empty and press `Enter` to keep the current secret.
 - **Rotate Credential** — choose an entry, type the new secret (hidden), and press `Enter`. The app updates SQLite and Notion, sets `Last Rotated` to today, and derives the next `Next Rotation Due` from the rotation frequency. The list refreshes in the background afterward.
+- **Rotate Master Key** — type `ROTATE` to confirm. The app generates a fresh 32-byte key, re-encrypts every stored secret and the Notion token in one transaction, and replaces the Keychain entry. If the database update fails, the old key is restored and nothing changes. Requires the macOS Keychain (unavailable when `QUANTUMDATA_MASTER_KEY` is set).
 - **Rotation reminders** — when a credential is due within 7 days (or overdue), the menu shows a banner listing the most urgent entries. A single aggregated macOS notification is delivered at most once per day; enable notifications for Script Editor or Terminal if macOS suppresses them.
 - **Store / Delete Notion API Key** — manage the integration token in SQLite.
 - **Delete Credential** — archives the Notion page and deletes the local secret. If the stored reference is stale, the app falls back to a unique case-insensitive title match; if several secrets share that title, it refuses to guess.
 
 ## Data and security
 
-- **Secrets are encrypted at rest.** `secrets.secret` and the Notion API key in `meta.value` are sealed with AES-256-GCM under a random 32-byte master key. The key is stored in the macOS Keychain (`com.quantumdata.credentials` / `master-key`), or supplied via `QUANTUMDATA_MASTER_KEY` (base64) on systems without a Keychain. Losing the key makes the database unrecoverable.
+- **Secrets are encrypted at rest.** `secrets.secret` and the Notion API key in `meta.value` are sealed with AES-256-GCM under a random 32-byte master key. The key is stored in the macOS Keychain (`com.quantumdata.credentials` / `master-key`) through the Security framework — it never passes through a subprocess command line — or supplied via `QUANTUMDATA_MASTER_KEY` (base64) on systems without a Keychain. Losing the key makes the database unrecoverable.
 - **Encryption is per-value and authenticated.** Each value gets a fresh 96-bit nonce and uses `quantumdata:sqlite:v1` as associated data, so tampering with the ciphertext fails the read instead of returning corrupted data.
-- **Plaintext backups are not created automatically.** Before the first encrypted startup, copy the database yourself if you want a rollback point; any such copy stays plaintext until you delete it. Set permissions on it:
-  ```bash
-  chmod 600 data/credentials.db
-  ```
-  Prefer full-disk encryption (FileVault on macOS) and restrict access to your user account.
+- **Rotating the master key is built in.** The menu's **Rotate Master Key** action generates a new key, re-encrypts every stored value in one transaction, and swaps the Keychain entry. The new key is written only after the data has been re-encrypted successfully, and the old key is restored if anything fails.
+- **The database file is locked down automatically.** On every launch the app sets the SQLite file to mode `600`, so no manual `chmod` is needed. Prefer full-disk encryption (FileVault on macOS) as well.
+- **Typed secrets are wiped when discarded.** Secret input fields are zeroized in memory on cancel, on save, and after use; the clipboard-clear timer wipes its copy of the secret once it fires.
 - **Notion never receives secret values.** Only metadata and the `sqlite://<uuid>` reference are sent.
 - **Rotation alerts run locally.** The app computes due dates in-process and sends a notification through `osascript`; no credential data leaves the machine. The date of the last notification is stored in `meta` so the alert is not repeated the same day.
 - **Clipboard hygiene.** A successful copy schedules a clear 45 seconds later. The clear only runs if the clipboard still holds the same secret, and it only runs while the app is open. Clipboard managers may keep their own copy of the value, so disable history for secret copies if that matters to you.
@@ -362,6 +362,8 @@ Dates must use `YYYY-MM-DD` (an ISO timestamp such as `2026-01-01T10:00:00Z` is 
 | `The SQLite database ... is encrypted. Start the app normally so it can load the master key.` | The database was opened without a key (for example by a script using the plaintext path). Launch `api-manager` normally, or export `QUANTUMDATA_MASTER_KEY`. |
 | `Failed to load the master key from the macOS Keychain` | Unlock the login keychain and approve access, or export `QUANTUMDATA_MASTER_KEY` for headless runs. |
 | `The stored value is encrypted but no master key is loaded.` | The database is encrypted but the key is missing or different. Use the original key; a different key cannot decrypt it. |
+| Master key rotation reports the key comes from `QUANTUMDATA_MASTER_KEY` | In-app rotation requires the macOS Keychain. Unset the variable, or rotate by changing the variable and re-encrypting the database yourself. |
+| Master key rotation failed | Nothing was modified and the old key was restored. Fix the reported error (disk space, permissions) and retry. |
 | Rotation notification never appears | Allow notifications for Script Editor/Terminal in **System Settings → Notifications**, and check the menu banner — it is the authoritative in-app alert. |
 | `Notion API error (object_not_found)` | The integration lacks access, or the ID is wrong. Share the database with the integration and use the data source ID, not the database page ID. |
 | `Notion API error (validation_error)` | A property name or type does not match the table in [Prepare the Notion database](#2-prepare-the-notion-database), or a select/date value is invalid. |
@@ -382,7 +384,7 @@ cargo fmt
 cargo test
 ```
 
-The suite currently contains 80 tests covering metadata mapping, update property clearing, SQLite updates and deletes, encryption and migration, rotation parsing and alerts, and TUI state transitions. Tests use temporary databases and do not touch your real database or the Notion API.
+The suite currently contains 88 tests covering metadata mapping, update property clearing, SQLite updates and deletes, encryption, migration, and master-key rotation, rotation parsing and alerts, and TUI state transitions. Tests use temporary databases and never touch your real database, the macOS Keychain, or the Notion API.
 
 Project layout:
 
