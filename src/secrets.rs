@@ -250,32 +250,15 @@ impl Database {
         Ok(None)
     }
 
-    /// Resolves a Notion `Credential Reference` (plus the displayed title as a
-    /// fallback) to the id of the matching local secret row. Exposed so the UI
-    /// can validate a delete target before mutating anything in Notion.
-    pub fn resolve_credential_id(
-        &self,
-        reference: Option<&str>,
-        title: &str,
-    ) -> Result<Option<String>> {
-        self.resolve_id(reference, title)
-    }
-
-    /// Deletes a row previously returned by [`Database::resolve_credential_id`].
-    pub fn delete_credential_by_id(&self, id: &str) -> Result<bool> {
-        self.delete_by_id(id)
-    }
-
     pub fn copy_secret_to_clipboard(&self, reference: &str, title: &str) -> Result<CopyOutcome> {
+        let missing = || anyhow!("No secret found for reference '{reference}' in SQLite database.");
+
         // Resolve the same way deletes and updates do: exact reference first,
         // then a unique title match when the reference has gone stale.
-        let id = self.resolve_id(Some(reference), title)?.ok_or_else(|| {
-            anyhow!("No secret found for reference '{reference}' in SQLite database.")
-        })?;
-
-        let secret = self.get_secret(&id)?.ok_or_else(|| {
-            anyhow!("No secret found for reference '{reference}' in SQLite database.")
-        })?;
+        let id = self
+            .resolve_credential_id(Some(reference), title)?
+            .ok_or_else(missing)?;
+        let secret = self.get_secret(&id)?.ok_or_else(missing)?;
 
         copy_to_clipboard(&secret)
     }
@@ -335,6 +318,17 @@ impl Database {
         Ok(())
     }
 
+    /// Decrypts a stored value when necessary and seals it under the new cipher.
+    /// Plaintext rows (written by an older build) are encrypted as-is.
+    fn reencrypt(old_cipher: &Cipher, new_cipher: &Cipher, stored: &str) -> Result<String> {
+        let plaintext = if is_encrypted(stored) {
+            old_cipher.decrypt(stored)?
+        } else {
+            stored.to_string()
+        };
+        new_cipher.encrypt(&plaintext)
+    }
+
     /// Re-encrypts every stored secret and the Notion API key under a new
     /// master key. All replacement values are computed before anything is
     /// written, and the writes happen in one transaction, so a failure leaves
@@ -360,12 +354,7 @@ impl Database {
             for row in rows {
                 let (id, stored): (String, String) =
                     row.context("Failed to read a secret row for rotation")?;
-                let plaintext = if is_encrypted(&stored) {
-                    old_cipher.decrypt(&stored)?
-                } else {
-                    stored
-                };
-                updates.push((id, new_cipher.encrypt(&plaintext)?));
+                updates.push((id, Self::reencrypt(old_cipher, &new_cipher, &stored)?));
             }
         }
 
@@ -380,17 +369,9 @@ impl Database {
                 .optional()
                 .context("Failed to read the Notion API key for rotation")?;
 
-            match stored {
-                Some(value) => {
-                    let plaintext = if is_encrypted(&value) {
-                        old_cipher.decrypt(&value)?
-                    } else {
-                        value
-                    };
-                    Some(new_cipher.encrypt(&plaintext)?)
-                }
-                None => None,
-            }
+            stored
+                .map(|value| Self::reencrypt(old_cipher, &new_cipher, &value))
+                .transpose()?
         };
 
         let transaction = self
@@ -439,7 +420,7 @@ impl Database {
             return Err(anyhow!("A credential name is required."));
         }
 
-        let Some(id) = self.resolve_id(reference, title)? else {
+        let Some(id) = self.resolve_credential_id(reference, title)? else {
             return Ok(false);
         };
 
@@ -461,7 +442,14 @@ impl Database {
         Ok(true)
     }
 
-    fn resolve_id(&self, reference: Option<&str>, title: &str) -> Result<Option<String>> {
+    /// Resolves a Notion `Credential Reference` (plus the displayed title as a
+    /// fallback) to the id of the matching local secret row. Exposed so the UI
+    /// can validate a delete target before mutating anything in Notion.
+    pub fn resolve_credential_id(
+        &self,
+        reference: Option<&str>,
+        title: &str,
+    ) -> Result<Option<String>> {
         let reference = reference.map(str::trim).filter(|value| !value.is_empty());
 
         if let Some(reference) = reference {
@@ -499,7 +487,8 @@ impl Database {
         Ok(count > 0)
     }
 
-    fn delete_by_id(&self, id: &str) -> Result<bool> {
+    /// Deletes a row previously returned by [`Database::resolve_credential_id`].
+    pub fn delete_credential_by_id(&self, id: &str) -> Result<bool> {
         let rows_affected = self
             .connection
             .execute("DELETE FROM secrets WHERE id = ?", params![id])

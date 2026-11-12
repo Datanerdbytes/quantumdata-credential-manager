@@ -925,7 +925,7 @@ impl Dashboard {
         metadata: NewCredential,
         original_name: String,
         original_reference: Option<String>,
-        new_secret: Option<String>,
+        mut new_secret: Option<String>,
     ) {
         let name = metadata.name.clone();
 
@@ -940,8 +940,6 @@ impl Dashboard {
             &name,
             new_secret.as_deref(),
         );
-
-        let mut new_secret = new_secret;
         new_secret.zeroize();
 
         let status = match (local, new_secret.is_some()) {
@@ -980,7 +978,7 @@ impl Dashboard {
         original_name: String,
         reference: Option<String>,
         next_due: Option<String>,
-        new_secret: String,
+        mut new_secret: String,
     ) {
         let name = metadata.name.clone();
         let local = self.database.update_credential(
@@ -989,7 +987,6 @@ impl Dashboard {
             &name,
             Some(&new_secret),
         );
-        let mut new_secret = new_secret;
         new_secret.zeroize();
 
         let notion = match page_id.as_deref() {
@@ -1329,7 +1326,7 @@ impl Dashboard {
                     return;
                 }
 
-                if master_key_from_env() {
+                if crate::crypto::master_key_is_from_env() {
                     self.status = "The master key comes from QUANTUMDATA_MASTER_KEY, so it cannot be rotated here. Change that variable and re-encrypt the database manually.".to_string();
                     return;
                 }
@@ -1344,28 +1341,31 @@ impl Dashboard {
                     return;
                 };
 
-                let new_key = crate::crypto::generate_master_key();
-
-                // Store the new key first: if the database rotation then fails,
-                // the (unchanged) database still opens because the old key can
-                // be restored. The reverse order would risk a database sealed
-                // under a key the keychain does not hold.
-                if let Err(error) = crate::crypto::store_master_key(&new_key) {
-                    self.status =
-                        format!("Master key rotation failed before anything changed: {error:#}");
-                    return;
-                }
-
-                match self.database.rotate_master_key(&new_key) {
-                    Ok(()) => {
+                match attempt_master_key_rotation(&mut self.database, old_key) {
+                    MasterKeyRotation::Rotated => {
                         self.back_to_menu();
                         self.status =
                             "Master key rotated. Every stored secret was re-encrypted.".to_string();
                     }
-                    Err(error) => {
-                        let _ = crate::crypto::store_master_key(&old_key);
+                    MasterKeyRotation::StoreFailed(error) => {
+                        self.status = format!(
+                            "Master key rotation failed before anything changed: {error:#}"
+                        );
+                    }
+                    MasterKeyRotation::RotationFailed(error) => {
                         self.status = format!(
                             "Master key rotation failed and the database was left unchanged: {error:#}"
+                        );
+                    }
+                    MasterKeyRotation::Desynced {
+                        rotation_error,
+                        restore_error,
+                    } => {
+                        self.status = format!(
+                            "CRITICAL: master key rotation failed ({rotation_error:#}) and \
+                             restoring the previous key failed too ({restore_error:#}). The \
+                             Keychain and the database are now out of sync — run Rotate Master \
+                             Key again to re-synchronize them."
                         );
                     }
                 }
@@ -2216,6 +2216,47 @@ impl Dashboard {
     }
 }
 
+/// Outcome of a master key rotation attempt.
+enum MasterKeyRotation {
+    /// The database was re-encrypted; the Keychain holds the new key.
+    Rotated,
+    /// The new key could not be stored; nothing changed anywhere.
+    StoreFailed(anyhow::Error),
+    /// Re-encryption failed; the database is unchanged and the Keychain was
+    /// restored to the previous key.
+    RotationFailed(anyhow::Error),
+    /// Re-encryption failed AND the Keychain restore failed: the Keychain and
+    /// the database are out of sync. Running the rotation again re-syncs them
+    /// (it overwrites the Keychain key and re-encrypts the database with it).
+    Desynced {
+        rotation_error: anyhow::Error,
+        restore_error: anyhow::Error,
+    },
+}
+
+/// Stores the new key first: if the database rotation then fails, the
+/// (unchanged) database still opens because the old key can be restored. The
+/// reverse order would risk a database sealed under a key the Keychain does
+/// not hold, with no way back.
+fn attempt_master_key_rotation(database: &mut Database, old_key: Key) -> MasterKeyRotation {
+    let new_key = crate::crypto::generate_master_key();
+
+    if let Err(error) = crate::crypto::store_master_key(&new_key) {
+        return MasterKeyRotation::StoreFailed(error);
+    }
+
+    match database.rotate_master_key(&new_key) {
+        Ok(()) => MasterKeyRotation::Rotated,
+        Err(rotation_error) => match crate::crypto::store_master_key(&old_key) {
+            Ok(()) => MasterKeyRotation::RotationFailed(rotation_error),
+            Err(restore_error) => MasterKeyRotation::Desynced {
+                rotation_error,
+                restore_error,
+            },
+        },
+    }
+}
+
 // Restores the terminal even if the app panics mid-TUI; without this a panic
 // would leave the terminal in raw mode on the alternate screen.
 fn install_panic_hook() {
@@ -2700,14 +2741,6 @@ fn optional_value(value: &str) -> Option<String> {
     } else {
         Some(value.to_string())
     }
-}
-
-/// True when QUANTUMDATA_MASTER_KEY is set to a non-empty value; in that mode
-/// the key lives outside the Keychain and cannot be rotated in-app.
-fn master_key_from_env() -> bool {
-    std::env::var("QUANTUMDATA_MASTER_KEY")
-        .map(|value| !value.trim().is_empty())
-        .unwrap_or(false)
 }
 
 /// Form dates must be a canonical `YYYY-MM-DD` (chrono would also accept

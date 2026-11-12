@@ -333,7 +333,7 @@ Dates must use `YYYY-MM-DD` (an ISO timestamp such as `2026-01-01T10:00:00Z` is 
 - **List Credentials** — browse everything in Notion; press `r` to refresh.
 - **Update Credential** — choose an entry, edit the prefilled metadata, then optionally type a replacement secret. Leave the secret field empty and press `Enter` to keep the current secret.
 - **Rotate Credential** — choose an entry, type the new secret (hidden), and press `Enter`. The app updates SQLite and Notion, sets `Last Rotated` to today, and derives the next `Next Rotation Due` from the rotation frequency. The list refreshes in the background afterward.
-- **Rotate Master Key** — type `ROTATE` to confirm. The app generates a fresh 32-byte key, re-encrypts every stored secret and the Notion token in one transaction, and replaces the Keychain entry. If the database update fails, the old key is restored and nothing changes. Requires the macOS Keychain (unavailable when `QUANTUMDATA_MASTER_KEY` is set).
+- **Rotate Master Key** — type `ROTATE` to confirm. The app generates a fresh 32-byte key, stores it in the Keychain, re-encrypts every stored secret and the Notion token in one transaction, and restores the old key if the re-encryption fails. Requires the macOS Keychain (unavailable when `QUANTUMDATA_MASTER_KEY` is set).
 - **Rotation reminders** — when a credential is due within 7 days (or overdue), the menu shows a banner listing the most urgent entries. A single aggregated macOS notification is delivered at most once per day; enable notifications for Script Editor or Terminal if macOS suppresses them.
 - **Store / Delete Notion API Key** — manage the integration token in SQLite.
 - **Delete Credential** — archives the Notion page and deletes the local secret. If the stored reference is stale, the app falls back to a unique case-insensitive title match; if several secrets share that title, it refuses to guess.
@@ -342,7 +342,7 @@ Dates must use `YYYY-MM-DD` (an ISO timestamp such as `2026-01-01T10:00:00Z` is 
 
 - **Secrets are encrypted at rest.** `secrets.secret` and the Notion API key in `meta.value` are sealed with AES-256-GCM under a random 32-byte master key. The key is stored in the macOS Keychain (`com.quantumdata.credentials` / `master-key`) through the Security framework — it never passes through a subprocess command line — or supplied via `QUANTUMDATA_MASTER_KEY` (base64) on systems without a Keychain. Losing the key makes the database unrecoverable.
 - **Encryption is per-value and authenticated.** Each value gets a fresh 96-bit nonce and uses `quantumdata:sqlite:v1` as associated data, so tampering with the ciphertext fails the read instead of returning corrupted data.
-- **Rotating the master key is built in.** The menu's **Rotate Master Key** action generates a new key, re-encrypts every stored value in one transaction, and swaps the Keychain entry. The new key is written only after the data has been re-encrypted successfully, and the old key is restored if anything fails.
+- **Rotating the master key is built in.** The menu's **Rotate Master Key** action generates a new key, stores it in the Keychain, and re-encrypts every stored value in one transaction. Storing the key first is deliberate: if the re-encryption fails, the previous key is restored and nothing has changed — the reverse order would risk a database sealed under a key the Keychain does not hold. In the rare case where both the re-encryption and the restore fail, the status says so and running **Rotate Master Key** again re-synchronizes the Keychain and the database.
 - **The database file is locked down automatically.** On every launch the app sets the SQLite file to mode `600`, so no manual `chmod` is needed. Prefer full-disk encryption (FileVault on macOS) as well.
 - **Typed secrets are wiped when discarded.** Secret input fields are zeroized in memory on cancel, on save, and after use; the clipboard-clear timer wipes its copy of the secret once it fires.
 - **Notion never receives secret values.** Only metadata and the `sqlite://<uuid>` reference are sent.
@@ -363,7 +363,7 @@ Dates must use `YYYY-MM-DD` (an ISO timestamp such as `2026-01-01T10:00:00Z` is 
 | `Failed to load the master key from the macOS Keychain` | Unlock the login keychain and approve access, or export `QUANTUMDATA_MASTER_KEY` for headless runs. |
 | `The stored value is encrypted but no master key is loaded.` | The database is encrypted but the key is missing or different. Use the original key; a different key cannot decrypt it. |
 | Master key rotation reports the key comes from `QUANTUMDATA_MASTER_KEY` | In-app rotation requires the macOS Keychain. Unset the variable, or rotate by changing the variable and re-encrypting the database yourself. |
-| Master key rotation failed | Nothing was modified and the old key was restored. Fix the reported error (disk space, permissions) and retry. |
+| Master key rotation failed | Nothing was modified and the old key was restored. Fix the reported error (disk space, permissions) and retry. If the status says CRITICAL, the Keychain and database are out of sync — run Rotate Master Key again to re-synchronize them. |
 | Rotation notification never appears | Allow notifications for Script Editor/Terminal in **System Settings → Notifications**, and check the menu banner — it is the authoritative in-app alert. |
 | `Notion API error (object_not_found)` | The integration lacks access, or the ID is wrong. Share the database with the integration and use the data source ID, not the database page ID. |
 | `Notion API error (validation_error)` | A property name or type does not match the table in [Prepare the Notion database](#2-prepare-the-notion-database), or a select/date value is invalid. |
@@ -382,9 +382,12 @@ Dates must use `YYYY-MM-DD` (an ISO timestamp such as `2026-01-01T10:00:00Z` is 
 ```bash
 cargo fmt
 cargo test
+scripts/verify.sh
 ```
 
-The suite currently contains 88 tests covering metadata mapping, update property clearing, SQLite updates and deletes, encryption, migration, and master-key rotation, rotation parsing and alerts, and TUI state transitions. Tests use temporary databases and never touch your real database, the macOS Keychain, or the Notion API.
+`scripts/verify.sh` runs the full local gauntlet: formatting, clippy with warnings denied, the test suite, and a smoke run of the real release binary that loads a throwaway master key, creates an encrypted database, and checks the encryption marker and file permissions — it never touches your Keychain or launches the TUI.
+
+The suite currently contains 89 tests covering metadata mapping, update property clearing, SQLite updates and deletes, encryption, migration, and master-key rotation, rotation parsing and alerts, TUI state transitions, and an end-to-end credential lifecycle. Tests use temporary databases and never touch your real database, the macOS Keychain, or the Notion API.
 
 Project layout:
 

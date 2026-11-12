@@ -98,6 +98,14 @@ pub fn generate_master_key() -> Key {
     Aes256Gcm::generate_key(&mut OsRng).into()
 }
 
+/// True when the master key comes from {MASTER_KEY_ENV} rather than the
+/// system keystore; such keys cannot be rotated in-app.
+pub fn master_key_is_from_env() -> bool {
+    env::var(MASTER_KEY_ENV)
+        .map(|value| !value.trim().is_empty())
+        .unwrap_or(false)
+}
+
 /// Persists a master key so the app can load it again on the next launch.
 /// Supported only where a system keystore exists (macOS Keychain); elsewhere
 /// the key must be supplied through {MASTER_KEY_ENV}.
@@ -179,14 +187,24 @@ fn store_keychain_key(key: &Key) -> Result<()> {
     })
 }
 
+// errSecItemNotFound from security-framework-sys; kept as a literal so this
+// crate does not need security-framework-sys as a direct dependency.
+#[cfg(target_os = "macos")]
+const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
+
 #[cfg(target_os = "macos")]
 fn read_keychain_key() -> Result<Option<Key>> {
     match security_framework::passwords::get_generic_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT) {
         Ok(bytes) => decode_key_bytes(&bytes).map(Some),
-        // Any keychain error (missing item, locked keychain, denied access) is
-        // treated as "no key available"; a missing item then takes the
-        // generate-and-store path, and anything else surfaces on the store.
-        Err(_) => Ok(None),
+        // Only a genuinely missing item may take the generate-and-store path.
+        // Any other failure (locked keychain, denied access) must surface:
+        // treating it as "no key" would generate a fresh key and overwrite
+        // the stored one before any decryption is ever attempted.
+        Err(error) if error.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(None),
+        Err(error) => Err(anyhow!(
+            "Failed to read the encryption key from the macOS Keychain: {error}. \
+             Unlock the keychain or set {MASTER_KEY_ENV}."
+        )),
     }
 }
 
