@@ -7,6 +7,9 @@ mod notion;
 mod rotation;
 mod secrets;
 
+#[cfg(test)]
+mod e2e;
+
 fn main() -> std::process::ExitCode {
     match cli::run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
