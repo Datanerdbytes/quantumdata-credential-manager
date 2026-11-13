@@ -691,6 +691,20 @@ impl Database {
         Ok(rows_affected > 0)
     }
 
+    /// Deletes every row from the `secrets` table and reports how many were
+    /// removed. This is a hard reset for a store whose Notion references no
+    /// longer match any local secret: it clears the unusable rows in one step
+    /// instead of deleting each credential individually. The Notion API key and
+    /// other `meta` values are left untouched.
+    pub fn wipe_secrets(&self) -> Result<usize> {
+        let rows_affected = self
+            .connection
+            .execute("DELETE FROM secrets", [])
+            .context("Failed to wipe the secrets table")?;
+
+        Ok(rows_affected)
+    }
+
     fn item_ids_by_title(&self, title: &str) -> Result<Vec<String>> {
         let mut statement = self
             .connection

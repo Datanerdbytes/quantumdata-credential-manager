@@ -32,7 +32,7 @@ use crate::rotation::{self, RotationAlert};
 use crate::secrets::{CLIPBOARD_CLEAR_SECONDS, CopyOutcome, Database, SecretItem};
 use zeroize::Zeroize;
 
-const MENU_ITEMS: [&str; 13] = [
+const MENU_ITEMS: [&str; 14] = [
     "Add Credential",
     "Import .env File",
     "Search / Retrieve Credential",
@@ -42,6 +42,7 @@ const MENU_ITEMS: [&str; 13] = [
     "Rotate Credential",
     "Rotate Master Key",
     "Restore from Backup",
+    "Wipe All Secrets",
     "Store Notion API Key",
     "Delete Notion API Key",
     "Delete Credential",
@@ -130,6 +131,7 @@ enum Screen {
     RotateSecret,
     RotateMasterKey,
     RestoreBackup,
+    WipeSecrets,
     SetNotionApiKey,
     DeleteNotionApiKey,
     DeleteCredential,
@@ -157,6 +159,7 @@ impl Screen {
             Screen::RotateSecret => "ROTATE CREDENTIAL · NEW SECRET",
             Screen::RotateMasterKey => "ROTATE MASTER KEY",
             Screen::RestoreBackup => "RESTORE FROM BACKUP",
+            Screen::WipeSecrets => "WIPE ALL SECRETS",
             Screen::SetNotionApiKey => "STORE NOTION API KEY",
             Screen::DeleteNotionApiKey => "DELETE NOTION API KEY",
             Screen::DeleteCredential => "DELETE CREDENTIAL",
@@ -202,6 +205,9 @@ impl Screen {
             Screen::RestoreBackup => {
                 "Enter the path to a backup database · Enter restores · Esc to go back"
             }
+            Screen::WipeSecrets => {
+                "Type WIPE to delete every local secret · Enter confirms · Esc to go back"
+            }
             Screen::SetNotionApiKey => "Type to edit · Enter to save · Esc to go back",
             Screen::DeleteNotionApiKey => {
                 "Type DELETE to confirm · Enter to delete · Esc to go back"
@@ -220,6 +226,7 @@ impl Screen {
                 | Screen::Register
                 | Screen::RotateMasterKey
                 | Screen::RestoreBackup
+                | Screen::WipeSecrets
                 | Screen::SetNotionApiKey
                 | Screen::DeleteNotionApiKey
         )
@@ -783,6 +790,7 @@ impl Dashboard {
             Screen::Register => Form::new(&["Existing credential", "Notion name"]),
             Screen::RotateMasterKey => Form::new(&["Type ROTATE to confirm"]),
             Screen::RestoreBackup => Form::new(&["Path to backup database"]),
+            Screen::WipeSecrets => Form::new(&["Type WIPE to confirm"]),
             Screen::SetNotionApiKey => Form::new(&["Notion API Key"]),
             Screen::DeleteNotionApiKey => Form::new(&["Type DELETE to confirm"]),
             _ => Form::new(&[]),
@@ -1543,6 +1551,35 @@ impl Dashboard {
                     }
                 }
             }
+            Screen::WipeSecrets => {
+                let confirmation = self.form.value(0).trim();
+                if confirmation.to_uppercase() != "WIPE" {
+                    self.status = "Type WIPE to confirm deleting every local secret.".to_string();
+                    return;
+                }
+
+                match self.database.wipe_secrets() {
+                    Ok(0) => {
+                        self.back_to_menu();
+                        self.status =
+                            "No secrets to wipe; the store was already empty.".to_string();
+                    }
+                    Ok(count) => {
+                        self.back_to_menu();
+                        self.credentials.clear();
+                        self.selected_credential = 0;
+                        self.search_selected = 0;
+                        self.status = format!(
+                            "Wiped {} secret{} from the local database.",
+                            count,
+                            if count == 1 { "" } else { "s" }
+                        );
+                    }
+                    Err(error) => {
+                        self.status = format!("Failed to wipe secrets: {error:#}");
+                    }
+                }
+            }
             Screen::SetNotionApiKey => {
                 let key = self.form.value(0).trim();
                 if key.is_empty() {
@@ -1809,9 +1846,10 @@ impl Dashboard {
                     6 => Screen::Rotate,
                     7 => Screen::RotateMasterKey,
                     8 => Screen::RestoreBackup,
-                    9 => Screen::SetNotionApiKey,
-                    10 => Screen::DeleteNotionApiKey,
-                    11 => Screen::DeleteCredential,
+                    9 => Screen::WipeSecrets,
+                    10 => Screen::SetNotionApiKey,
+                    11 => Screen::DeleteNotionApiKey,
+                    12 => Screen::DeleteCredential,
                     _ => return true,
                 };
                 self.open(screen);
@@ -1974,6 +2012,11 @@ impl Dashboard {
                 frame,
                 area,
                 "Restores secrets from a backup database (for example data/credentials.db.locked-*). The backup must open with the current master key.",
+            ),
+            Screen::WipeSecrets => self.render_form(
+                frame,
+                area,
+                "Deletes every secret from the local SQLite database. Notion entries and the Notion API key are left untouched. This cannot be undone.",
             ),
             Screen::DeleteCredential => {
                 let items = credential_items(&self.credentials);
@@ -3911,6 +3954,95 @@ mod tests {
 
         assert_eq!(dashboard.screen, Screen::RestoreBackup);
         assert_eq!(dashboard.form.value(0), "");
+    }
+
+    #[test]
+    fn menu_selects_the_wipe_secrets_screen() {
+        let (database, _file) = test_database();
+        let mut dashboard = Dashboard::new(database);
+        dashboard.selected = 9;
+
+        dashboard.handle_key(KeyCode::Enter);
+
+        assert_eq!(dashboard.screen, Screen::WipeSecrets);
+        assert_eq!(dashboard.form.value(0), "");
+    }
+
+    #[test]
+    fn wipe_secrets_requires_typing_wipe() {
+        let (database, _file) = test_database();
+        database
+            .create_item("OpenAI", None, "sk-openai")
+            .expect("failed to create item");
+        let mut dashboard = Dashboard::new(database);
+        dashboard.open(Screen::WipeSecrets);
+        dashboard.form.fields[0].1 = "no".into();
+
+        dashboard.submit();
+
+        // Wrong confirmation must not delete anything.
+        assert_eq!(dashboard.screen, Screen::WipeSecrets);
+        assert_eq!(
+            dashboard.status,
+            "Type WIPE to confirm deleting every local secret."
+        );
+    }
+
+    #[test]
+    fn wipe_secrets_deletes_every_local_secret() {
+        let (database, _file) = test_database();
+        database
+            .create_item("OpenAI", None, "sk-openai")
+            .expect("failed to create item");
+        database
+            .create_item("NVIDIA", None, "nvapi-nvidia")
+            .expect("failed to create item");
+        assert_eq!(database.stored_secret_count().expect("count"), 2);
+
+        let removed = database.wipe_secrets().expect("wipe should succeed");
+
+        assert_eq!(removed, 2);
+        assert_eq!(database.stored_secret_count().expect("count"), 0);
+    }
+
+    #[test]
+    fn wipe_secrets_keeps_the_notion_api_key() {
+        let file = NamedTempFile::new().expect("failed to create temp file");
+        let database =
+            Database::open_with_key(file.path(), [7u8; 32]).expect("failed to open database");
+        database
+            .create_item("OpenAI", None, "sk-openai")
+            .expect("failed to create item");
+        database
+            .set_notion_api_key("ntn_test")
+            .expect("failed to store notion key");
+
+        database.wipe_secrets().expect("wipe should succeed");
+
+        assert_eq!(database.stored_secret_count().expect("count"), 0);
+        assert_eq!(
+            database.get_notion_api_key().expect("read key").as_deref(),
+            Some("ntn_test")
+        );
+    }
+
+    #[test]
+    fn wipe_secrets_through_the_form_clears_the_store() {
+        let (database, _file) = test_database();
+        database
+            .create_item("OpenAI", None, "sk-openai")
+            .expect("failed to create item");
+        let mut dashboard = Dashboard::new(database);
+        dashboard.credentials = vec![sample_credential()];
+        dashboard.open(Screen::WipeSecrets);
+        dashboard.form.fields[0].1 = "WIPE".into();
+
+        dashboard.submit();
+
+        assert_eq!(dashboard.screen, Screen::Menu);
+        assert_eq!(dashboard.status, "Wiped 1 secret from the local database.");
+        assert!(dashboard.credentials.is_empty());
+        assert_eq!(dashboard.database.stored_secret_count().expect("count"), 0);
     }
 
     #[test]
