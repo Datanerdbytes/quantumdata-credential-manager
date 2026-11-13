@@ -25,14 +25,14 @@ use crate::crypto::Key;
 use crate::env_import;
 use crate::models::Credential;
 use crate::notion::{
-    NewCredential, archive_credential, create_credential, update_credential,
+    NewCredential, WipeNotionOutcome, archive_credential, create_credential, update_credential,
     update_credential_reference,
 };
 use crate::rotation::{self, RotationAlert};
 use crate::secrets::{CLIPBOARD_CLEAR_SECONDS, CopyOutcome, Database, SecretItem};
 use zeroize::Zeroize;
 
-const MENU_ITEMS: [&str; 14] = [
+const MENU_ITEMS: [&str; 15] = [
     "Add Credential",
     "Import .env File",
     "Search / Retrieve Credential",
@@ -43,6 +43,7 @@ const MENU_ITEMS: [&str; 14] = [
     "Rotate Master Key",
     "Restore from Backup",
     "Wipe All Secrets",
+    "Wipe Notion Credentials",
     "Store Notion API Key",
     "Delete Notion API Key",
     "Delete Credential",
@@ -132,6 +133,7 @@ enum Screen {
     RotateMasterKey,
     RestoreBackup,
     WipeSecrets,
+    WipeNotion,
     SetNotionApiKey,
     DeleteNotionApiKey,
     DeleteCredential,
@@ -160,6 +162,7 @@ impl Screen {
             Screen::RotateMasterKey => "ROTATE MASTER KEY",
             Screen::RestoreBackup => "RESTORE FROM BACKUP",
             Screen::WipeSecrets => "WIPE ALL SECRETS",
+            Screen::WipeNotion => "WIPE NOTION CREDENTIALS",
             Screen::SetNotionApiKey => "STORE NOTION API KEY",
             Screen::DeleteNotionApiKey => "DELETE NOTION API KEY",
             Screen::DeleteCredential => "DELETE CREDENTIAL",
@@ -208,6 +211,9 @@ impl Screen {
             Screen::WipeSecrets => {
                 "Type WIPE to delete every local secret · Enter confirms · Esc to go back"
             }
+            Screen::WipeNotion => {
+                "Type WIPE to archive every Notion entry · Enter confirms · Esc to go back"
+            }
             Screen::SetNotionApiKey => "Type to edit · Enter to save · Esc to go back",
             Screen::DeleteNotionApiKey => {
                 "Type DELETE to confirm · Enter to delete · Esc to go back"
@@ -227,6 +233,7 @@ impl Screen {
                 | Screen::RotateMasterKey
                 | Screen::RestoreBackup
                 | Screen::WipeSecrets
+                | Screen::WipeNotion
                 | Screen::SetNotionApiKey
                 | Screen::DeleteNotionApiKey
         )
@@ -277,6 +284,12 @@ struct PendingLoad {
 struct PendingImport {
     receiver: Receiver<Result<ImportOutcome, String>>,
     path: String,
+}
+
+/// Handle to a running Notion wipe: the worker archives pages and reports the
+/// counts back through this channel.
+struct PendingWipeNotion {
+    receiver: Receiver<Result<WipeNotionOutcome, String>>,
 }
 
 #[derive(Default)]
@@ -386,6 +399,7 @@ struct Dashboard {
     result_lines: Vec<String>,
     pending_load: Option<PendingLoad>,
     pending_import: Option<PendingImport>,
+    pending_wipe_notion: Option<PendingWipeNotion>,
     notify_rotation: bool,
     database: Database,
 }
@@ -410,6 +424,7 @@ impl Dashboard {
             result_lines: Vec::new(),
             pending_load: None,
             pending_import: None,
+            pending_wipe_notion: None,
             notify_rotation: false,
             database,
         }
@@ -521,6 +536,7 @@ impl Dashboard {
     fn poll_background(&mut self) {
         self.poll_load();
         self.poll_import();
+        self.poll_wipe_notion();
     }
 
     fn poll_load(&mut self) {
@@ -543,7 +559,9 @@ impl Dashboard {
     }
 
     fn has_pending_work(&self) -> bool {
-        self.pending_load.is_some() || self.pending_import.is_some()
+        self.pending_load.is_some()
+            || self.pending_import.is_some()
+            || self.pending_wipe_notion.is_some()
     }
 
     fn poll_import(&mut self) {
@@ -654,6 +672,64 @@ impl Dashboard {
             path: display_path,
         });
         self.status = format!("Importing credentials from {path}…");
+    }
+
+    /// Archives every Notion credential page on a worker thread so the TUI
+    /// stays responsive while the API calls run one page at a time.
+    fn start_wipe_notion(&mut self) {
+        let db_path = self.database.path().to_path_buf();
+        let key = self.database.key();
+        let (sender, receiver) = mpsc::channel();
+
+        std::thread::spawn(move || {
+            let result = Database::open_with_optional_key(&db_path, key)
+                .and_then(|database| crate::notion::archive_all_credentials(&database))
+                .map_err(|error| format!("{error:#}"));
+            let _ = sender.send(result);
+        });
+
+        self.pending_wipe_notion = Some(PendingWipeNotion { receiver });
+        self.status = "Archiving Notion credentials…".to_string();
+    }
+
+    fn poll_wipe_notion(&mut self) {
+        let Some(pending) = self.pending_wipe_notion.take() else {
+            return;
+        };
+
+        match pending.receiver.try_recv() {
+            Ok(result) => self.apply_wipe_notion(result),
+            Err(TryRecvError::Empty) => {
+                self.pending_wipe_notion = Some(pending);
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.status = "Notion wipe stopped unexpectedly.".to_string();
+            }
+        }
+    }
+
+    fn apply_wipe_notion(&mut self, result: std::result::Result<WipeNotionOutcome, String>) {
+        match result {
+            Ok(outcome) => {
+                self.credentials.clear();
+                self.selected_credential = 0;
+                self.search_selected = 0;
+
+                let mut status = format!(
+                    "Archived {} Notion credential{}.",
+                    outcome.archived,
+                    if outcome.archived == 1 { "" } else { "s" }
+                );
+                if !outcome.failed.is_empty() {
+                    status.push_str(&format!(" {} could not be archived.", outcome.failed.len()));
+                }
+                self.status = status;
+            }
+            Err(error) => {
+                self.status = format!("Notion wipe failed: {error}");
+            }
+        }
+        self.back_to_menu();
     }
 
     fn apply_loaded(&mut self, request: LoadRequest, credentials: Vec<Credential>) {
@@ -791,6 +867,7 @@ impl Dashboard {
             Screen::RotateMasterKey => Form::new(&["Type ROTATE to confirm"]),
             Screen::RestoreBackup => Form::new(&["Path to backup database"]),
             Screen::WipeSecrets => Form::new(&["Type WIPE to confirm"]),
+            Screen::WipeNotion => Form::new(&["Type WIPE to confirm"]),
             Screen::SetNotionApiKey => Form::new(&["Notion API Key"]),
             Screen::DeleteNotionApiKey => Form::new(&["Type DELETE to confirm"]),
             _ => Form::new(&[]),
@@ -1580,6 +1657,20 @@ impl Dashboard {
                     }
                 }
             }
+            Screen::WipeNotion => {
+                let confirmation = self.form.value(0).trim();
+                if confirmation.to_uppercase() != "WIPE" {
+                    self.status = "Type WIPE to confirm archiving every Notion entry.".to_string();
+                    return;
+                }
+
+                if self.pending_wipe_notion.is_some() {
+                    self.status = "A Notion wipe is already running.".to_string();
+                    return;
+                }
+
+                self.start_wipe_notion();
+            }
             Screen::SetNotionApiKey => {
                 let key = self.form.value(0).trim();
                 if key.is_empty() {
@@ -1847,9 +1938,10 @@ impl Dashboard {
                     7 => Screen::RotateMasterKey,
                     8 => Screen::RestoreBackup,
                     9 => Screen::WipeSecrets,
-                    10 => Screen::SetNotionApiKey,
-                    11 => Screen::DeleteNotionApiKey,
-                    12 => Screen::DeleteCredential,
+                    10 => Screen::WipeNotion,
+                    11 => Screen::SetNotionApiKey,
+                    12 => Screen::DeleteNotionApiKey,
+                    13 => Screen::DeleteCredential,
                     _ => return true,
                 };
                 self.open(screen);
@@ -2017,6 +2109,11 @@ impl Dashboard {
                 frame,
                 area,
                 "Deletes every secret from the local SQLite database. Notion entries and the Notion API key are left untouched. This cannot be undone.",
+            ),
+            Screen::WipeNotion => self.render_form(
+                frame,
+                area,
+                "Archives every credential page in the Notion data source. Local secrets and the Notion API key are left untouched. This cannot be undone.",
             ),
             Screen::DeleteCredential => {
                 let items = credential_items(&self.credentials);
@@ -3966,6 +4063,60 @@ mod tests {
 
         assert_eq!(dashboard.screen, Screen::WipeSecrets);
         assert_eq!(dashboard.form.value(0), "");
+    }
+
+    #[test]
+    fn menu_selects_the_wipe_notion_screen() {
+        let (database, _file) = test_database();
+        let mut dashboard = Dashboard::new(database);
+        dashboard.selected = 10;
+
+        dashboard.handle_key(KeyCode::Enter);
+
+        assert_eq!(dashboard.screen, Screen::WipeNotion);
+        assert_eq!(dashboard.form.value(0), "");
+    }
+
+    #[test]
+    fn wipe_notion_requires_typing_wipe() {
+        let (database, _file) = test_database();
+        let mut dashboard = Dashboard::new(database);
+        dashboard.open(Screen::WipeNotion);
+        dashboard.form.fields[0].1 = "no".into();
+
+        dashboard.submit();
+
+        // Wrong confirmation must not start the archive job.
+        assert_eq!(dashboard.screen, Screen::WipeNotion);
+        assert_eq!(
+            dashboard.status,
+            "Type WIPE to confirm archiving every Notion entry."
+        );
+        assert!(dashboard.pending_wipe_notion.is_none());
+    }
+
+    #[test]
+    fn wipe_notion_starts_the_background_job() {
+        let (database, _file) = test_database();
+        let mut dashboard = Dashboard::new(database);
+        dashboard.open(Screen::WipeNotion);
+        dashboard.form.fields[0].1 = "WIPE".into();
+
+        dashboard.submit();
+
+        assert!(dashboard.pending_wipe_notion.is_some());
+        assert!(dashboard.has_pending_work());
+
+        // Drain the worker so it does not outlive the temp database. Without a
+        // Notion key the job fails, which is enough to prove it was started.
+        for _ in 0..200 {
+            dashboard.poll_background();
+            if !dashboard.has_pending_work() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!dashboard.has_pending_work());
     }
 
     #[test]

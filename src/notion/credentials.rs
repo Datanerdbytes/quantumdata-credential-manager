@@ -324,6 +324,42 @@ pub fn archive_credential(page_id: &str, database: &Database) -> Result<()> {
     Ok(())
 }
 
+/// Result of archiving every Notion credential page. Each page is archived on
+/// its own, so some can fail while others succeed; the counts report both.
+#[derive(Debug, Default)]
+pub struct WipeNotionOutcome {
+    pub archived: usize,
+    pub failed: Vec<String>,
+}
+
+/// Archives every credential page in the configured data source, one page at a
+/// time. A single page that cannot be archived (a permission or transient API
+/// error) is recorded and does not abort the rest; the caller reports the
+/// counts. Notion has no hard delete, so "wipe" means archiving each page.
+pub fn archive_all_credentials(database: &Database) -> Result<WipeNotionOutcome> {
+    let client = NotionClient::new(database)?;
+    let credentials = list_credentials(database)?;
+
+    let mut outcome = WipeNotionOutcome::default();
+    for credential in credentials {
+        let Some(page_id) = credential.id.as_deref().filter(|id| !id.trim().is_empty()) else {
+            outcome
+                .failed
+                .push(format!("{}: no page ID", credential.name));
+            continue;
+        };
+
+        match client.archive_page(page_id) {
+            Ok(_) => outcome.archived += 1,
+            Err(error) => outcome
+                .failed
+                .push(format!("{}: {error:#}", credential.name)),
+        }
+    }
+
+    Ok(outcome)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
