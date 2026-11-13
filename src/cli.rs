@@ -24,12 +24,15 @@ use ratatui::{
 use crate::crypto::Key;
 use crate::env_import;
 use crate::models::Credential;
-use crate::notion::{NewCredential, archive_credential, create_credential, update_credential};
+use crate::notion::{
+    NewCredential, archive_credential, create_credential, update_credential,
+    update_credential_reference,
+};
 use crate::rotation::{self, RotationAlert};
 use crate::secrets::{CLIPBOARD_CLEAR_SECONDS, CopyOutcome, Database, SecretItem};
 use zeroize::Zeroize;
 
-const MENU_ITEMS: [&str; 12] = [
+const MENU_ITEMS: [&str; 13] = [
     "Add Credential",
     "Import .env File",
     "Search / Retrieve Credential",
@@ -38,6 +41,7 @@ const MENU_ITEMS: [&str; 12] = [
     "Register Existing Credential",
     "Rotate Credential",
     "Rotate Master Key",
+    "Restore from Backup",
     "Store Notion API Key",
     "Delete Notion API Key",
     "Delete Credential",
@@ -125,6 +129,7 @@ enum Screen {
     Rotate,
     RotateSecret,
     RotateMasterKey,
+    RestoreBackup,
     SetNotionApiKey,
     DeleteNotionApiKey,
     DeleteCredential,
@@ -151,6 +156,7 @@ impl Screen {
             Screen::Rotate => "ROTATE CREDENTIAL",
             Screen::RotateSecret => "ROTATE CREDENTIAL · NEW SECRET",
             Screen::RotateMasterKey => "ROTATE MASTER KEY",
+            Screen::RestoreBackup => "RESTORE FROM BACKUP",
             Screen::SetNotionApiKey => "STORE NOTION API KEY",
             Screen::DeleteNotionApiKey => "DELETE NOTION API KEY",
             Screen::DeleteCredential => "DELETE CREDENTIAL",
@@ -193,6 +199,9 @@ impl Screen {
             Screen::RotateMasterKey => {
                 "Type ROTATE to confirm · Enter rotates the key · Esc to go back"
             }
+            Screen::RestoreBackup => {
+                "Enter the path to a backup database · Enter restores · Esc to go back"
+            }
             Screen::SetNotionApiKey => "Type to edit · Enter to save · Esc to go back",
             Screen::DeleteNotionApiKey => {
                 "Type DELETE to confirm · Enter to delete · Esc to go back"
@@ -210,6 +219,7 @@ impl Screen {
                 | Screen::UpdateDetails
                 | Screen::Register
                 | Screen::RotateMasterKey
+                | Screen::RestoreBackup
                 | Screen::SetNotionApiKey
                 | Screen::DeleteNotionApiKey
         )
@@ -265,8 +275,36 @@ struct PendingImport {
 #[derive(Default)]
 struct ImportOutcome {
     imported: Vec<String>,
+    repaired: Vec<String>,
     skipped: Vec<String>,
     failed: Vec<String>,
+}
+
+/// Colour weight of a single banner segment, so each part of the status line
+/// can stand out on its own (red for a problem, green for OK, muted for the
+/// separators) instead of the whole line sharing one colour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SegmentTone {
+    /// A healthy value: secrets present, token set, key loaded.
+    Good,
+    /// A problem that stops the user: zero secrets, missing token/key.
+    Bad,
+    /// Secondary text such as the `·` separators.
+    Muted,
+}
+
+/// One piece of the status line: the text and how loudly to colour it.
+#[derive(Debug, Clone)]
+struct BannerSegment {
+    text: String,
+    tone: SegmentTone,
+}
+
+/// Startup summary of the local store, derived from [`StoreHealth`]. It calls
+/// out an empty store, which is the root cause behind most "no secret found"
+/// reports, without echoing the full database path.
+struct StoreBanner {
+    segments: Vec<BannerSegment>,
 }
 
 struct ImportDefaults {
@@ -369,6 +407,93 @@ impl Dashboard {
             database,
         }
     }
+    /// Builds the store-health banner, or `None` when nothing needs flagging.
+    /// A healthy store (secrets present, Notion token set, master key loaded)
+    /// returns `None`, so the UI shows no banner at all and only warns when a
+    /// problem would break copying.
+    fn store_banner(&self) -> Option<StoreBanner> {
+        let health = self.database.store_health();
+
+        let problems = health.secret_count == 0 || !health.has_notion_key || !health.encrypted;
+        if !problems {
+            return None;
+        }
+
+        let separator = || BannerSegment {
+            text: " · ".to_string(),
+            tone: SegmentTone::Muted,
+        };
+
+        // Zero secrets and a missing token/key are hard problems, so they go
+        // red; healthy values go green. That makes an unusable store jump out
+        // instead of blending into one amber line.
+        let secret_tone = if health.secret_count == 0 {
+            SegmentTone::Bad
+        } else {
+            SegmentTone::Good
+        };
+        let notion_tone = if health.has_notion_key {
+            SegmentTone::Good
+        } else {
+            SegmentTone::Bad
+        };
+        let key_tone = if health.encrypted {
+            SegmentTone::Good
+        } else {
+            SegmentTone::Bad
+        };
+
+        let mut segments = vec![
+            BannerSegment {
+                text: format!(
+                    "{} secret{}",
+                    health.secret_count,
+                    if health.secret_count == 1 { "" } else { "s" }
+                ),
+                tone: secret_tone,
+            },
+            separator(),
+            BannerSegment {
+                text: format!(
+                    "notion {}",
+                    if health.has_notion_key {
+                        "ok"
+                    } else {
+                        "missing"
+                    }
+                ),
+                tone: notion_tone,
+            },
+            separator(),
+            BannerSegment {
+                text: format!("master {}", if health.encrypted { "ok" } else { "none" }),
+                tone: key_tone,
+            },
+        ];
+
+        // Add the actionable hint for whichever problem is present.
+        if health.secret_count == 0 {
+            segments.push(separator());
+            segments.push(BannerSegment {
+                text: "EMPTY — copy will fail".to_string(),
+                tone: SegmentTone::Bad,
+            });
+        } else if !health.has_notion_key {
+            segments.push(separator());
+            segments.push(BannerSegment {
+                text: "set a Notion key".to_string(),
+                tone: SegmentTone::Bad,
+            });
+        } else {
+            segments.push(separator());
+            segments.push(BannerSegment {
+                text: "start the app normally to load the master key".to_string(),
+                tone: SegmentTone::Bad,
+            });
+        }
+
+        Some(StoreBanner { segments })
+    }
 
     fn start_load(&mut self, request: LoadRequest) {
         let path = self.database.path().to_path_buf();
@@ -442,9 +567,15 @@ impl Dashboard {
         let mut lines = vec![format!(
             "Imported {} of {} credentials from {path}.",
             outcome.imported.len(),
-            outcome.imported.len() + outcome.skipped.len() + outcome.failed.len()
+            outcome.imported.len()
+                + outcome.repaired.len()
+                + outcome.skipped.len()
+                + outcome.failed.len()
         )];
 
+        if !outcome.repaired.is_empty() {
+            lines.push(format!("Repaired {}", outcome.repaired.len()));
+        }
         if !outcome.skipped.is_empty() {
             lines.push(format!("Skipped {}", outcome.skipped.len()));
         }
@@ -460,6 +591,17 @@ impl Dashboard {
             }
             if outcome.imported.len() > 20 {
                 lines.push(format!("  … and {} more", outcome.imported.len() - 20));
+            }
+        }
+
+        if !outcome.repaired.is_empty() {
+            lines.push(String::new());
+            lines.push("Repaired".to_string());
+            for entry in outcome.repaired.iter().take(20) {
+                lines.push(format!("  {entry}"));
+            }
+            if outcome.repaired.len() > 20 {
+                lines.push(format!("  … and {} more", outcome.repaired.len() - 20));
             }
         }
 
@@ -640,6 +782,7 @@ impl Dashboard {
             Screen::UpdateSecret => Form::new(&[]),
             Screen::Register => Form::new(&["Existing credential", "Notion name"]),
             Screen::RotateMasterKey => Form::new(&["Type ROTATE to confirm"]),
+            Screen::RestoreBackup => Form::new(&["Path to backup database"]),
             Screen::SetNotionApiKey => Form::new(&["Notion API Key"]),
             Screen::DeleteNotionApiKey => Form::new(&["Type DELETE to confirm"]),
             _ => Form::new(&[]),
@@ -1370,6 +1513,36 @@ impl Dashboard {
                     }
                 }
             }
+            Screen::RestoreBackup => {
+                let path = self.form.value(0).trim();
+                if path.is_empty() {
+                    self.status = "Path to a backup database is required.".to_string();
+                    return;
+                }
+
+                let backup_path = expand_tilde(path);
+                match self.database.restore_from_backup(&backup_path) {
+                    Ok(0) => {
+                        self.back_to_menu();
+                        self.status = format!(
+                            "Restore finished: no new secrets were added from {}.",
+                            backup_path.display()
+                        );
+                    }
+                    Ok(count) => {
+                        self.back_to_menu();
+                        self.status = format!(
+                            "Restored {} secret{} from {}.",
+                            count,
+                            if count == 1 { "" } else { "s" },
+                            backup_path.display()
+                        );
+                    }
+                    Err(error) => {
+                        self.status = format!("Restore failed: {error:#}");
+                    }
+                }
+            }
             Screen::SetNotionApiKey => {
                 let key = self.form.value(0).trim();
                 if key.is_empty() {
@@ -1635,9 +1808,10 @@ impl Dashboard {
                     5 => Screen::Register,
                     6 => Screen::Rotate,
                     7 => Screen::RotateMasterKey,
-                    8 => Screen::SetNotionApiKey,
-                    9 => Screen::DeleteNotionApiKey,
-                    10 => Screen::DeleteCredential,
+                    8 => Screen::RestoreBackup,
+                    9 => Screen::SetNotionApiKey,
+                    10 => Screen::DeleteNotionApiKey,
+                    11 => Screen::DeleteCredential,
                     _ => return true,
                 };
                 self.open(screen);
@@ -1675,10 +1849,33 @@ impl Dashboard {
 
         render_header(frame, layout[0]);
 
+        // The store-health banner only appears when something needs flagging.
+        // A healthy store shows no banner at all, so the header stays clean and
+        // the warning only takes space when it matters.
+        let banner = self.store_banner();
+        let mut body_area = layout[1];
+        if let Some(banner) = banner.as_ref()
+            && body_area.height > 3
+        {
+            // Border (2) + one content line = 3 rows.
+            let sections = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(3), Constraint::Min(3)])
+                .split(body_area);
+            render_store_banner(frame, sections[0], banner);
+            body_area = sections[1];
+        }
+
+        self.render_body(frame, body_area);
+
+        render_status(frame, layout[2], &self.status);
+    }
+
+    fn render_body(&mut self, frame: &mut Frame, area: Rect) {
         match self.screen {
             Screen::Menu => {
                 let alerts = self.rotation_alerts();
-                let mut menu_area = layout[1];
+                let mut menu_area = area;
 
                 if !alerts.is_empty() && menu_area.height >= 8 {
                     let visible = if alerts.len() > 4 { 3 } else { alerts.len() };
@@ -1704,27 +1901,27 @@ impl Dashboard {
                     None,
                 );
             }
-            Screen::Add => self.render_add_choice(frame, layout[1]),
+            Screen::Add => self.render_add_choice(frame, area),
             Screen::AddDetails => self.render_form(
                 frame,
-                layout[1],
+                area,
                 "Secrets stay in local SQLite database; Notion stores metadata.",
             ),
-            Screen::AddSecret => self.render_secret(frame, layout[1]),
-            Screen::AddExisting => self.render_add_existing(frame, layout[1]),
-            Screen::AddResult => self.render_add_result(frame, layout[1]),
+            Screen::AddSecret => self.render_secret(frame, area),
+            Screen::AddExisting => self.render_add_existing(frame, area),
+            Screen::AddResult => self.render_add_result(frame, area),
             Screen::ImportEnv => self.render_form(
                 frame,
-                layout[1],
+                area,
                 "Reads KEY=VALUE lines, stores each secret locally, then registers metadata in Notion.",
             ),
-            Screen::ImportResult => self.render_add_result(frame, layout[1]),
-            Screen::Search => self.render_search(frame, layout[1]),
+            Screen::ImportResult => self.render_add_result(frame, area),
+            Screen::Search => self.render_search(frame, area),
             Screen::List => {
                 let items = credential_items(&self.credentials);
                 render_selectable_list(
                     frame,
-                    layout[1],
+                    area,
                     self.screen.title(),
                     items,
                     self.selected_credential,
@@ -1732,13 +1929,13 @@ impl Dashboard {
                 );
             }
             Screen::Details => {
-                self.render_details(frame, layout[1]);
+                self.render_details(frame, area);
             }
             Screen::Update => {
                 let items = credential_items(&self.credentials);
                 render_selectable_list(
                     frame,
-                    layout[1],
+                    area,
                     self.screen.title(),
                     items,
                     self.selected_credential,
@@ -1747,37 +1944,42 @@ impl Dashboard {
             }
             Screen::UpdateDetails => self.render_form(
                 frame,
-                layout[1],
+                area,
                 "Changes are written to Notion; the secret stays in the local SQLite database.",
             ),
-            Screen::UpdateSecret => self.render_update_secret(frame, layout[1]),
+            Screen::UpdateSecret => self.render_update_secret(frame, area),
             Screen::Register => self.render_form(
                 frame,
-                layout[1],
+                area,
                 "Link an existing credential without re-entering secrets.",
             ),
             Screen::Rotate => {
                 let items = credential_items(&self.credentials);
                 render_selectable_list(
                     frame,
-                    layout[1],
+                    area,
                     self.screen.title(),
                     items,
                     self.selected_credential,
                     Some("No credentials available to rotate."),
                 );
             }
-            Screen::RotateSecret => self.render_rotate_secret(frame, layout[1]),
+            Screen::RotateSecret => self.render_rotate_secret(frame, area),
             Screen::RotateMasterKey => self.render_form(
                 frame,
-                layout[1],
+                area,
                 "Generates a new 32-byte master key, re-encrypts every stored secret, and replaces the Keychain entry. The old key is discarded.",
+            ),
+            Screen::RestoreBackup => self.render_form(
+                frame,
+                area,
+                "Restores secrets from a backup database (for example data/credentials.db.locked-*). The backup must open with the current master key.",
             ),
             Screen::DeleteCredential => {
                 let items = credential_items(&self.credentials);
                 render_selectable_list(
                     frame,
-                    layout[1],
+                    area,
                     self.screen.title(),
                     items,
                     self.selected_credential,
@@ -1786,17 +1988,15 @@ impl Dashboard {
             }
             Screen::SetNotionApiKey => self.render_form(
                 frame,
-                layout[1],
+                area,
                 "Enter your Notion API key. It will be stored in the local SQLite database.",
             ),
             Screen::DeleteNotionApiKey => self.render_form(
                 frame,
-                layout[1],
+                area,
                 "Type DELETE to confirm removal of the Notion API Key from the local database.",
             ),
         }
-
-        render_status(frame, layout[2], &self.status);
     }
 
     fn render_form(&self, frame: &mut Frame, area: Rect, note: &str) {
@@ -2564,7 +2764,61 @@ fn run_import(
         };
 
         let reference = format!("sqlite://{item_id}");
-        if registered_names.contains(&key_lower) || registered_references.contains(&reference) {
+        if registered_references.contains(&reference) {
+            outcome
+                .skipped
+                .push(format!("{}: already registered in Notion", entry.key));
+            continue;
+        }
+
+        // The Notion entry already exists under this name. When its reference
+        // still points at a row that is gone (the local database was replaced
+        // or reset), the entry is unusable: every copy fails with "no secret
+        // found". Repairing the reference is what makes it work again.
+        if let Some(existing) = registered
+            .iter()
+            .find(|credential| credential.name.to_lowercase() == key_lower)
+        {
+            let dangling = match existing.credential_reference.as_deref() {
+                Some(existing_reference) => {
+                    let id = existing_reference
+                        .trim()
+                        .strip_prefix("sqlite://")
+                        .unwrap_or(existing_reference.trim());
+                    !database
+                        .contains_secret(id)
+                        .map_err(|error| format!("{error:#}"))?
+                }
+                None => true,
+            };
+
+            if dangling {
+                let Some(page_id) = existing.id.as_deref().filter(|id| !id.trim().is_empty())
+                else {
+                    outcome.failed.push(format!(
+                        "{}: the Notion entry has no page ID, so its reference cannot be repaired",
+                        entry.key
+                    ));
+                    continue;
+                };
+
+                match update_credential_reference(page_id, &reference, &database) {
+                    Ok(()) => {
+                        registered_references.insert(reference.clone());
+                        outcome.repaired.push(format!(
+                            "{}: repointed from '{}' to '{reference}'",
+                            entry.key,
+                            existing.credential_reference.as_deref().unwrap_or("(none)")
+                        ));
+                    }
+                    Err(error) => outcome.failed.push(format!(
+                        "{}: could not repair the reference: {error:#}",
+                        entry.key
+                    )),
+                }
+                continue;
+            }
+
             outcome
                 .skipped
                 .push(format!("{}: already registered in Notion", entry.key));
@@ -2827,6 +3081,48 @@ fn credential_item(credential: &Credential) -> ListItem<'static> {
     ]))
 }
 
+fn render_store_banner(frame: &mut Frame, area: Rect, banner: &StoreBanner) {
+    // Banners only render for warning states. The frame and title match the
+    // header panel (dim border, green bold title) so the banner reads as part
+    // of the app chrome rather than a red alarm; the per-segment colours below
+    // still carry the severity of each value.
+    let border_color = BORDER;
+    let title_color = ACCENT;
+    let label = "STORE · ATTENTION";
+
+    let spans: Vec<Span> = std::iter::once(Span::styled("  ", Style::default().fg(title_color)))
+        .chain(banner.segments.iter().map(|segment| {
+            let style = match segment.tone {
+                SegmentTone::Good => Style::default().fg(ACCENT),
+                SegmentTone::Bad => Style::default().fg(DANGER).add_modifier(Modifier::BOLD),
+                SegmentTone::Muted => Style::default().fg(MUTED),
+            };
+            Span::styled(segment.text.clone(), style)
+        }))
+        .collect();
+
+    let line = Line::from(spans);
+
+    frame.render_widget(
+        Paragraph::new(line)
+            .style(Style::default().bg(PANEL_BG))
+            .wrap(Wrap { trim: false })
+            .block(
+                Block::default()
+                    .title(Line::from(Span::styled(
+                        format!(" {label} "),
+                        Style::default()
+                            .fg(title_color)
+                            .add_modifier(Modifier::BOLD),
+                    )))
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(border_color))
+                    .style(Style::default().bg(PANEL_BG)),
+            ),
+        area,
+    );
+}
+
 fn render_rotation_panel(frame: &mut Frame, area: Rect, alerts: &[RotationAlert]) {
     let visible = if alerts.len() > 4 { 3 } else { alerts.len() };
 
@@ -2909,6 +3205,15 @@ mod tests {
         (database, file)
     }
 
+    /// Flattens a banner's segments into a single string for assertions.
+    fn banner_text(banner: &StoreBanner) -> String {
+        banner
+            .segments
+            .iter()
+            .map(|segment| segment.text.as_str())
+            .collect()
+    }
+
     fn sample_credential() -> Credential {
         Credential {
             id: Some("page-1".into()),
@@ -2960,6 +3265,67 @@ mod tests {
         }
 
         dashboard
+    }
+
+    #[test]
+    fn store_banner_warns_when_the_store_is_empty() {
+        let (database, _file) = test_database();
+        let dashboard = Dashboard::new(database);
+
+        let banner = dashboard.store_banner().expect("empty store must warn");
+        let detail = banner_text(&banner);
+
+        assert!(detail.contains("0 secrets"), "{detail}");
+        assert!(detail.contains("EMPTY"), "{detail}");
+        // A zero count and an empty store must be flagged as problems.
+        assert!(
+            banner
+                .segments
+                .iter()
+                .any(|segment| segment.tone == SegmentTone::Bad),
+            "{detail}"
+        );
+        // The line must stay short enough not to truncate in the panel.
+        assert!(detail.len() <= 70, "detail too long: {detail}");
+    }
+
+    #[test]
+    fn store_banner_flags_a_missing_notion_key() {
+        let file = NamedTempFile::new().expect("failed to create temp file");
+        let database =
+            Database::open_with_key(file.path(), [7u8; 32]).expect("failed to open database");
+        database
+            .create_item("OpenAI", None, "secret")
+            .expect("failed to create item");
+        let dashboard = Dashboard::new(database);
+
+        let banner = dashboard.store_banner().expect("missing token must warn");
+        let detail = banner_text(&banner);
+
+        assert!(detail.contains("notion missing"), "{detail}");
+        let notion = banner
+            .segments
+            .iter()
+            .find(|segment| segment.text.contains("notion"))
+            .expect("notion segment");
+        assert_eq!(notion.tone, SegmentTone::Bad);
+    }
+
+    #[test]
+    fn store_banner_is_hidden_when_everything_is_healthy() {
+        let file = NamedTempFile::new().expect("failed to create temp file");
+        let database =
+            Database::open_with_key(file.path(), [7u8; 32]).expect("failed to open database");
+        database
+            .create_item("OpenAI", None, "secret")
+            .expect("failed to create item");
+        database
+            .set_notion_api_key("ntn_test")
+            .expect("failed to store notion key");
+        let dashboard = Dashboard::new(database);
+
+        // Healthy store: no banner at all, so the UI stays clean.
+        assert!(dashboard.store_banner().is_none());
     }
 
     #[test]
@@ -3532,6 +3898,18 @@ mod tests {
         dashboard.handle_key(KeyCode::Enter);
 
         assert_eq!(dashboard.screen, Screen::RotateMasterKey);
+        assert_eq!(dashboard.form.value(0), "");
+    }
+
+    #[test]
+    fn menu_selects_the_restore_backup_screen() {
+        let (database, _file) = test_database();
+        let mut dashboard = Dashboard::new(database);
+        dashboard.selected = 8;
+
+        dashboard.handle_key(KeyCode::Enter);
+
+        assert_eq!(dashboard.screen, Screen::RestoreBackup);
         assert_eq!(dashboard.form.value(0), "");
     }
 

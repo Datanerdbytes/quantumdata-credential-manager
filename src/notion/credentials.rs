@@ -304,6 +304,20 @@ pub fn update_credential(
     Ok(())
 }
 
+/// Repoints an existing Notion entry at another local secret. Only the
+/// `Credential Reference` property is patched, so every other property keeps
+/// the value it already has.
+pub fn update_credential_reference(
+    page_id: &str,
+    reference: &str,
+    database: &Database,
+) -> Result<()> {
+    let client = NotionClient::new(database)?;
+    let properties = json!({ "Credential Reference": text_property(reference) });
+    client.update_page(page_id, &properties)?;
+    Ok(())
+}
+
 pub fn archive_credential(page_id: &str, database: &Database) -> Result<()> {
     let client = NotionClient::new(database)?;
     client.archive_page(page_id)?;

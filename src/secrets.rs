@@ -25,6 +25,17 @@ pub struct SecretItem {
     pub title: String,
 }
 
+/// Snapshot of the local store's state, used for the startup diagnostic
+/// banner. It answers the two questions that make "no secret found" easy to
+/// diagnose: how many secrets the store holds, and whether the Notion token
+/// and master key are in place.
+#[derive(Debug, Clone)]
+pub struct StoreHealth {
+    pub secret_count: usize,
+    pub encrypted: bool,
+    pub has_notion_key: bool,
+}
+
 pub struct Database {
     connection: Connection,
     cipher: Option<Cipher>,
@@ -251,16 +262,198 @@ impl Database {
     }
 
     pub fn copy_secret_to_clipboard(&self, reference: &str, title: &str) -> Result<CopyOutcome> {
-        let missing = || anyhow!("No secret found for reference '{reference}' in SQLite database.");
-
         // Resolve the same way deletes and updates do: exact reference first,
         // then a unique title match when the reference has gone stale.
         let id = self
             .resolve_credential_id(Some(reference), title)?
-            .ok_or_else(missing)?;
-        let secret = self.get_secret(&id)?.ok_or_else(missing)?;
+            .ok_or_else(|| self.missing_reference_error(reference, title))?;
+        let secret = self
+            .get_secret(&id)?
+            .ok_or_else(|| self.missing_reference_error(reference, title))?;
 
         copy_to_clipboard(&secret)
+    }
+
+    /// Names the database that was searched and how much it holds. A Notion
+    /// reference can point at a row that lives in a different database file
+    /// (for example a store that was replaced), and the path is the only way
+    /// to tell that apart from a genuinely deleted credential. An empty store
+    /// is called out separately because it almost always means the database
+    /// was reset or a stale `DB_PATH` is pointing somewhere else, not that the
+    /// Notion page is wrong.
+    fn missing_reference_error(&self, reference: &str, title: &str) -> anyhow::Error {
+        let stored = self.stored_secret_count().unwrap_or(0);
+
+        if stored == 0 {
+            return anyhow!(
+                "No secret found for '{title}' (reference '{reference}') in {} — the store is EMPTY. \
+                 This database was likely reset, or DB_PATH points at the wrong file. \
+                 Restore a backup into that path, or re-import the credentials.",
+                self.path.display()
+            );
+        }
+
+        anyhow!(
+            "No secret found for '{title}' (reference '{reference}') in {} — {stored} stored. \
+             The Notion reference may point at a different database file.",
+            self.path.display()
+        )
+    }
+
+    /// Number of secrets currently stored in this database.
+    pub fn stored_secret_count(&self) -> Result<usize> {
+        let count: i64 = self
+            .connection
+            .query_row("SELECT COUNT(*) FROM secrets", [], |row| row.get(0))
+            .context("Failed to count the stored secrets")?;
+
+        Ok(count as usize)
+    }
+
+    /// Whether the database is sealed under the loaded master key.
+    pub fn is_encrypted(&self) -> bool {
+        self.cipher.is_some()
+    }
+
+    /// Snapshot of the store's health for the startup banner. Counts and the
+    /// key check are cheap; this is what lets the UI call out an empty store
+    /// before the user tries to copy a credential.
+    pub fn store_health(&self) -> StoreHealth {
+        let secret_count = self.stored_secret_count().unwrap_or(0);
+        let notion_key = self.get_notion_api_key().ok().flatten();
+
+        StoreHealth {
+            secret_count,
+            encrypted: self.is_encrypted(),
+            has_notion_key: notion_key.is_some(),
+        }
+    }
+
+    /// Copies the secrets (and the Notion token) from another database file
+    /// into this one, inserting only rows whose id is not already present.
+    /// This is the in-app recovery path for an empty store: point it at a
+    /// backup (`credentials.db.locked-*`) and every recoverable secret comes
+    /// back. The backup must open with the master key already loaded here;
+    /// otherwise its encrypted rows cannot be read and an error is returned
+    /// before anything is written.
+    pub fn restore_from_backup(&self, backup_path: &Path) -> Result<usize> {
+        if !backup_path.exists() {
+            let hint = if backup_path.is_relative() {
+                " Paths are resolved from the app's working directory; use an absolute path."
+            } else {
+                ""
+            };
+            bail!("Backup file not found: {}.{hint}", backup_path.display());
+        }
+
+        if backup_path == self.path {
+            bail!("The backup file is the same as the open database.");
+        }
+
+        let backup = Connection::open(backup_path)
+            .with_context(|| format!("Failed to open backup {}", backup_path.display()))?;
+
+        // A plaintext backup (older build, or no key was loaded) can be read
+        // directly; an encrypted one needs the key this database already holds.
+        let backup_has_marker: Option<String> = backup
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?",
+                params![ENCRYPTION_MARKER],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap_or(None);
+
+        let backup_cipher = match backup_has_marker.as_deref() {
+            Some(_) => match self.key.as_ref() {
+                Some(key) => Some(Cipher::new(key)),
+                None => bail!(
+                    "The backup is encrypted but this database was opened without a master key."
+                ),
+            },
+            None => None,
+        };
+
+        let rows: Vec<(String, String, Option<String>, String)> = {
+            let mut statement = backup
+                .prepare("SELECT id, title, username, secret FROM secrets")
+                .context("Failed to read secrets from the backup")?;
+            let mapped = statement
+                .query_map([], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })
+                .context("Failed to query backup secrets")?;
+            mapped
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .context("Failed to collect backup secrets")?
+        };
+
+        // Decrypt every row under the backup's key (if any) before writing, so
+        // a wrong key fails cleanly instead of half-restoring plaintext rows.
+        let mut restored: Vec<(String, String, Option<String>, String)> = Vec::new();
+        for (id, title, username, stored) in rows {
+            let plaintext = match (&backup_cipher, is_encrypted(&stored)) {
+                (Some(cipher), true) => cipher.decrypt(&stored)?,
+                (None, true) => bail!(
+                    "The backup is encrypted but no master key is loaded; restore is not possible."
+                ),
+                (_, false) => stored,
+            };
+            restored.push((id, title, username, plaintext));
+        }
+
+        let transaction = self
+            .connection
+            .unchecked_transaction()
+            .context("Failed to start the restore")?;
+
+        let mut count = 0;
+        for (id, title, username, plaintext) in restored {
+            let stored = self.encrypt(&plaintext)?;
+            let changed = transaction
+                .execute(
+                    "INSERT INTO secrets (id, title, username, secret)
+                     VALUES (?, ?, ?, ?)
+                     ON CONFLICT(id) DO NOTHING",
+                    params![id, title, username, stored],
+                )
+                .context("Failed to restore a secret")?;
+            count += changed;
+        }
+
+        // Carry the Notion token over only when this store does not already
+        // have one, so a restore never clobbers a freshly entered key.
+        let has_local_key = self.get_notion_api_key()?.is_some();
+        if !has_local_key
+            && let Ok(Some(stored)) = backup
+                .query_row(
+                    "SELECT value FROM meta WHERE key = ?",
+                    params![NOTION_API_KEY_ID],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+        {
+            let plaintext = match (&backup_cipher, is_encrypted(&stored)) {
+                (Some(cipher), true) => cipher.decrypt(&stored)?,
+                (None, true) => {
+                    bail!("The backup's Notion key is encrypted but no master key is loaded.")
+                }
+                (_, false) => stored,
+            };
+            transaction
+                .execute(
+                    "INSERT INTO meta (key, value) VALUES (?, ?)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![NOTION_API_KEY_ID, self.encrypt(&plaintext)?],
+                )
+                .context("Failed to restore the Notion API key")?;
+        }
+
+        transaction
+            .commit()
+            .context("Failed to commit the restore")?;
+
+        Ok(count)
     }
 
     pub fn set_notion_api_key(&self, key: &str) -> Result<()> {
@@ -454,7 +647,7 @@ impl Database {
 
         if let Some(reference) = reference {
             let id = reference.strip_prefix("sqlite://").unwrap_or(reference);
-            if self.contains_id(id)? {
+            if self.contains_secret(id)? {
                 return Ok(Some(id.to_string()));
             }
         }
@@ -474,7 +667,8 @@ impl Database {
         }
     }
 
-    fn contains_id(&self, id: &str) -> Result<bool> {
+    /// True when a secret with this id exists in this database.
+    pub fn contains_secret(&self, id: &str) -> Result<bool> {
         let count: i64 = self
             .connection
             .query_row(
@@ -1125,5 +1319,173 @@ mod tests {
                 .expect("lookup should not fail")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn copy_error_calls_out_an_empty_store() {
+        let (database, _directory) = test_database();
+
+        let error = database
+            .copy_secret_to_clipboard("sqlite://missing-id", "NVIDIA")
+            .expect_err("copying from an empty store should fail");
+
+        let message = format!("{error:#}");
+        assert!(message.contains("store is EMPTY"), "unexpected: {message}");
+        assert!(message.contains("reset"), "unexpected: {message}");
+    }
+
+    #[test]
+    fn copy_error_reports_remaining_secrets_when_not_empty() {
+        let (database, _directory) = test_database();
+        database
+            .create_item("OpenAI", None, "secret")
+            .expect("failed to create item");
+
+        let error = database
+            .copy_secret_to_clipboard("sqlite://missing-id", "NVIDIA")
+            .expect_err("copying a missing reference should fail");
+
+        let message = format!("{error:#}");
+        assert!(message.contains("1 stored"), "unexpected: {message}");
+        assert!(
+            message.contains("different database file"),
+            "unexpected: {message}"
+        );
+    }
+
+    #[test]
+    fn store_health_reports_an_empty_store() {
+        let (database, _directory) = test_database();
+
+        let health = database.store_health();
+
+        assert_eq!(health.secret_count, 0);
+        assert!(!health.encrypted);
+        assert!(!health.has_notion_key);
+    }
+
+    #[test]
+    fn store_health_reflects_secrets_and_notion_key() {
+        let (database, _directory) = encrypted_test_database();
+        database
+            .create_item("OpenAI", None, "secret")
+            .expect("failed to create item");
+        database
+            .set_notion_api_key("ntn_test")
+            .expect("failed to store notion key");
+
+        let health = database.store_health();
+
+        assert_eq!(health.secret_count, 1);
+        assert!(health.encrypted);
+        assert!(health.has_notion_key);
+    }
+
+    #[test]
+    fn restore_from_backup_recovers_secrets_into_an_empty_store() {
+        let directory = tempfile::tempdir().expect("failed to create temp directory");
+        let live_path = directory.path().join("credentials.db");
+        let backup_path = directory.path().join("credentials.db.locked-backup");
+        let key: Key = [7u8; 32];
+
+        // Seed the backup with two encrypted secrets and a Notion token.
+        {
+            let backup = Database::open_with_key(&backup_path, key).expect("failed to open backup");
+            backup
+                .create_item("OpenAI", None, "sk-openai")
+                .expect("failed to seed backup");
+            backup
+                .create_item("NVIDIA", None, "nvapi-nvidia")
+                .expect("failed to seed backup");
+            backup
+                .set_notion_api_key("ntn_backup")
+                .expect("failed to seed notion key");
+        }
+
+        // The live store is empty but sealed under the same master key.
+        let live = Database::open_with_key(&live_path, key).expect("failed to open live store");
+        assert_eq!(live.store_health().secret_count, 0);
+
+        let restored = live
+            .restore_from_backup(&backup_path)
+            .expect("restore should succeed");
+
+        assert_eq!(restored, 2);
+        assert_eq!(live.store_health().secret_count, 2);
+        assert_eq!(
+            live.get_notion_api_key().expect("read key").as_deref(),
+            Some("ntn_backup")
+        );
+    }
+
+    #[test]
+    fn restore_from_backup_skips_ids_that_already_exist() {
+        let directory = tempfile::tempdir().expect("failed to create temp directory");
+        let live_path = directory.path().join("credentials.db");
+        let backup_path = directory.path().join("credentials.db.locked-backup");
+        let key: Key = [7u8; 32];
+
+        let backup_id = {
+            let backup = Database::open_with_key(&backup_path, key).expect("failed to open backup");
+            backup
+                .create_item("OpenAI", None, "sk-openai")
+                .expect("failed to seed backup")
+        };
+
+        let live = Database::open_with_key(&live_path, key).expect("failed to open live store");
+        live.create_item("OpenAI", None, "sk-live")
+            .expect("failed to seed live");
+        // Align the live id with the backup's so the restore hits a duplicate.
+        live.connection
+            .execute(
+                "UPDATE secrets SET id = ? WHERE title = 'OpenAI'",
+                params![backup_id],
+            )
+            .expect("failed to align ids");
+
+        let restored = live
+            .restore_from_backup(&backup_path)
+            .expect("restore should succeed");
+
+        // The id already exists, so nothing new is inserted and the live
+        // secret value is preserved.
+        assert_eq!(restored, 0);
+        assert_eq!(live.store_health().secret_count, 1);
+        assert_eq!(
+            live.get_secret(&backup_id).expect("read secret").as_deref(),
+            Some("sk-live")
+        );
+    }
+
+    #[test]
+    fn restore_from_backup_rejects_a_missing_file() {
+        let directory = tempfile::tempdir().expect("failed to create temp directory");
+        let live = Database::open(directory.path().join("credentials.db").as_path())
+            .expect("failed to open live store");
+
+        let error = live
+            .restore_from_backup(&directory.path().join("does-not-exist.db"))
+            .expect_err("missing backup should fail");
+
+        assert!(format!("{error:#}").contains("Backup file not found"));
+        // Absolute paths need no working-directory hint.
+        assert!(!format!("{error:#}").contains("absolute path"));
+
+        let relative_error = live
+            .restore_from_backup(Path::new("no-such-backup.db"))
+            .expect_err("missing relative backup should fail");
+
+        assert!(format!("{relative_error:#}").contains("absolute path"));
+    }
+
+    #[test]
+    fn restore_from_backup_refuses_the_open_database() {
+        let (database, _directory) = test_database();
+
+        let error = database
+            .restore_from_backup(database.path())
+            .expect_err("restoring the open database should fail");
+
+        assert!(format!("{error:#}").contains("same as the open database"));
     }
 }
