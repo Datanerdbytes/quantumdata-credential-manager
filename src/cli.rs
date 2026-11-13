@@ -1019,7 +1019,47 @@ impl Dashboard {
     fn create_new_credential(&mut self) {
         let name = self.form.value(0).trim().to_string();
 
+        // Refuse a name that already exists, so the copy/delete title fallback
+        // can never become ambiguous. The check runs here, before any write,
+        // so a rejected add leaves the store untouched.
+        match self.database.title_exists(&name) {
+            Ok(true) => {
+                self.screen = Screen::AddSecret;
+                self.status =
+                    format!("A credential named '{name}' already exists. Choose a different name.");
+                return;
+            }
+            Ok(false) => {}
+            Err(error) => {
+                self.screen = Screen::AddSecret;
+                self.status = format!("Could not check for a duplicate name: {error:#}");
+                return;
+            }
+        }
+
         let mut secret = std::mem::take(&mut self.secret_input);
+
+        // Refuse a secret that is already stored under another credential, so
+        // the same API key is not kept twice.
+        match self.database.secret_exists(&secret) {
+            Ok(true) => {
+                secret.zeroize();
+                drop(secret);
+                self.screen = Screen::AddSecret;
+                self.status =
+                    "That API secret is already stored for another credential.".to_string();
+                return;
+            }
+            Ok(false) => {}
+            Err(error) => {
+                secret.zeroize();
+                drop(secret);
+                self.screen = Screen::AddSecret;
+                self.status = format!("Could not check for a duplicate secret: {error:#}");
+                return;
+            }
+        }
+
         let item_id = match self.database.create_item(&name, None, &secret) {
             Ok(id) => id,
             Err(error) => {
@@ -4075,6 +4115,52 @@ mod tests {
 
         assert_eq!(dashboard.screen, Screen::WipeNotion);
         assert_eq!(dashboard.form.value(0), "");
+    }
+
+    #[test]
+    fn create_rejects_a_duplicate_name() {
+        let (database, _file) = test_database();
+        database
+            .create_item("Test Credential", None, "sk-existing")
+            .expect("failed to seed item");
+
+        let mut dashboard = filled_dashboard();
+        dashboard.database = database;
+        dashboard.screen = Screen::AddSecret;
+        dashboard.secret_input = "sk-new".to_string();
+
+        dashboard.perform_action(PendingAction::CreateItem);
+
+        // The existing store must be unchanged and the user sent back to the
+        // secret screen with an explanatory status.
+        assert_eq!(dashboard.screen, Screen::AddSecret);
+        assert_eq!(
+            dashboard.status,
+            "A credential named 'Test Credential' already exists. Choose a different name."
+        );
+    }
+
+    #[test]
+    fn create_rejects_a_duplicate_secret() {
+        let (database, _file) = test_database();
+        database
+            .create_item("OpenAI", None, "sk-shared")
+            .expect("failed to seed item");
+
+        let mut dashboard = filled_dashboard();
+        dashboard.database = database;
+        dashboard.screen = Screen::AddSecret;
+        dashboard.secret_input = "sk-shared".to_string();
+
+        dashboard.perform_action(PendingAction::CreateItem);
+
+        assert_eq!(dashboard.screen, Screen::AddSecret);
+        assert_eq!(
+            dashboard.status,
+            "That API secret is already stored for another credential."
+        );
+        // The secret input is zeroized on rejection.
+        assert!(dashboard.secret_input.is_empty());
     }
 
     #[test]

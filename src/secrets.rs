@@ -681,6 +681,49 @@ impl Database {
         Ok(count > 0)
     }
 
+    /// True when a credential with this title already exists. Matching is
+    /// case-insensitive, mirroring how titles are resolved on copy and delete,
+    /// so a near-duplicate name cannot slip in and make the fallback ambiguous.
+    pub fn title_exists(&self, title: &str) -> Result<bool> {
+        let count: i64 = self
+            .connection
+            .query_row(
+                "SELECT COUNT(*) FROM secrets WHERE title = ? COLLATE NOCASE",
+                params![title.trim()],
+                |row| row.get(0),
+            )
+            .context("Failed to check whether the title exists")?;
+
+        Ok(count > 0)
+    }
+
+    /// True when this exact secret value is already stored for another
+    /// credential. Stored secrets are encrypted, so every row is decrypted and
+    /// compared in plaintext; a match means the same API key is being reused.
+    pub fn secret_exists(&self, secret: &str) -> Result<bool> {
+        if secret.is_empty() {
+            return Ok(false);
+        }
+
+        let mut statement = self
+            .connection
+            .prepare("SELECT secret FROM secrets")
+            .context("Failed to prepare the secret lookup")?;
+
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .context("Failed to query stored secrets")?;
+
+        for row in rows {
+            let stored = row.context("Failed to read a stored secret")?;
+            if self.decrypt(&stored)? == secret {
+                return Ok(true);
+            }
+        }
+
+        Ok(false)
+    }
+
     /// Deletes a row previously returned by [`Database::resolve_credential_id`].
     pub fn delete_credential_by_id(&self, id: &str) -> Result<bool> {
         let rows_affected = self
@@ -1087,6 +1130,32 @@ mod tests {
         let raw = raw_secret(&database, &id);
         assert!(raw.starts_with("enc:v1:"));
         assert_ne!(raw, "sk-plaintext");
+    }
+
+    #[test]
+    fn title_exists_is_case_insensitive() {
+        let (database, _directory) = test_database();
+        database
+            .create_item("OpenAI", None, "sk-openai")
+            .expect("failed to create item");
+
+        assert!(database.title_exists("OpenAI").expect("check"));
+        assert!(database.title_exists("openai").expect("check"));
+        assert!(database.title_exists("  OpenAI  ").expect("check"));
+        assert!(!database.title_exists("NVIDIA").expect("check"));
+    }
+
+    #[test]
+    fn secret_exists_detects_a_duplicate_value() {
+        let (database, _directory) = encrypted_test_database();
+        database
+            .create_item("OpenAI", None, "sk-shared")
+            .expect("failed to create item");
+
+        assert!(database.secret_exists("sk-shared").expect("check"));
+        assert!(!database.secret_exists("sk-other").expect("check"));
+        // An empty secret is never reported as a duplicate.
+        assert!(!database.secret_exists("").expect("check"));
     }
 
     #[test]

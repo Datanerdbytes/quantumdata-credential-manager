@@ -326,7 +326,7 @@ Dates must use `YYYY-MM-DD` (an ISO timestamp such as `2026-01-01T10:00:00Z` is 
 ### Credential flows
 
 - **Add Credential**
-  - *Create a new credential* — enter metadata, then the secret. The app creates the SQLite row first, then the Notion page.
+  - *Create a new credential* — enter metadata, then the secret. The app creates the SQLite row first, then the Notion page. A name that already exists (case-insensitive) or a secret already stored under another credential is rejected before anything is written.
   - *Use an existing credential* — pick a secret already in SQLite and register new metadata in Notion. This is the working path; the standalone **Register Existing Credential** menu entry is still a placeholder.
 - **Import .env File** — enter a path (for example `~/project/.env`) plus optional environment, owner, repository, and rotation frequency. The app imports every valid `KEY=VALUE` line: the secret goes to SQLite titled with the variable name, and the metadata is registered in Notion. Blank values, invalid variable names, file duplicates, and entries already registered in Notion are skipped. If a local secret with the same title exists but has no Notion entry, the importer links it instead of creating a duplicate, so re-running after fixing an error resumes where it stopped. Notion failures are reported per key without stopping the rest.
 - **Search / Retrieve Credential** — filter as you type across name, owner, environment, repository, and environment variable. Open details, press `c` to copy.
