@@ -372,6 +372,13 @@ Dates must use `YYYY-MM-DD` (an ISO timestamp such as `2026-01-01T10:00:00Z` is 
 | `Notion API error (object_not_found)` | The integration lacks access, or the ID is wrong. Share the database with the integration and use the data source ID, not the database page ID. |
 | `Notion API error (validation_error)` | A property name or type does not match the table in [Prepare the Notion database](#2-prepare-the-notion-database), or a select/date value is invalid. |
 | `No secret found for reference ...` | The Notion reference points to a missing row. If the message says the store is **EMPTY**, the database at `DB_PATH` was reset or is the wrong file — restore a backup there or re-import. Otherwise correct the `Credential Reference`, or rely on the title fallback when the title is unique. |
+| Restore from Backup reports `the backup is encrypted but no master key is loaded` | The backup is sealed but this store has no key. Launch the app normally so the Keychain key loads, or export `QUANTUMDATA_MASTER_KEY`, then retry. |
+| Restore from Backup reports the backup is under a different key | The backup was sealed with a different master key than the one loaded here. AES-256-GCM cannot read it without the original key; restore is not possible. Recover that key, or re-import the credentials from their source. |
+| Restore from Backup reports `Backup file not found` | The path is wrong or relative to a different directory. Use an absolute path; the hint names the working directory for relative paths. |
+| Wipe All Secrets says `No secrets to wipe` | The local `secrets` table is already empty; nothing to do. |
+| Wipe Notion Credentials reports `Notion API key not found` | Store the Notion token first, then retry. The wipe archives Notion pages and needs API access. |
+| Wipe Notion Credentials reports some pages `could not be archived` | Those pages failed (usually a permission or transient API error) while the rest were archived. Re-run to retry the failures. |
+| Wipe All Secrets / Wipe Notion Credentials did nothing after typing WIPE | The confirmation is case-insensitive but must be exactly `WIPE` (no extra characters), then press `Enter`. |
 | Credential disappears between launches | Two databases are in use. Set an absolute `DB_PATH` and remove stray `credentials.db` files. |
 | Delete says the title is ambiguous | Multiple local secrets share that name. Rename one or fix the `Credential Reference` in Notion. |
 | `Clipboard unavailable (pbcopy not found)` | Run the app directly on macOS, or set `QUANTUMDATA_ALLOW_STDOUT_SECRET=1` to print the secret to the terminal instead. Clear the terminal afterwards. |
