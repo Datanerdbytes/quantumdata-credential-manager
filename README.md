@@ -398,7 +398,7 @@ scripts/verify.sh
 
 `scripts/verify.sh` runs the full local gauntlet: formatting, clippy with warnings denied, the test suite, and a smoke run of the real release binary that loads a throwaway master key, creates an encrypted database, and checks the encryption marker and file permissions — it never touches your Keychain or launches the TUI.
 
-The suite currently contains 89 tests covering metadata mapping, update property clearing, SQLite updates and deletes, encryption, migration, and master-key rotation, rotation parsing and alerts, TUI state transitions, and an end-to-end credential lifecycle. Tests use temporary databases and never touch your real database, the macOS Keychain, or the Notion API.
+The suite currently contains 133 tests covering metadata mapping, update property clearing, SQLite updates and deletes, encryption, migration, and master-key rotation, rotation parsing and alerts, TUI state transitions, and an end-to-end credential lifecycle. Tests use temporary databases and never touch your real database, the macOS Keychain, or the Notion API.
 
 Project layout:
 

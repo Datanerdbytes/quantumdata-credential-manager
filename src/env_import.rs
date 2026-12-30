@@ -1,9 +1,16 @@
 use std::collections::HashSet;
+use zeroize::Zeroize;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnvEntry {
     pub key: String,
     pub value: String,
+}
+
+impl Drop for EnvEntry {
+    fn drop(&mut self) {
+        self.value.zeroize();
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -19,10 +26,7 @@ pub fn parse(contents: &str) -> ParsedEnv {
     for (index, raw) in contents.lines().enumerate() {
         let line_number = index + 1;
         let line = raw.trim_start_matches('\u{feff}').trim();
-        let line = line
-            .strip_prefix("export ")
-            .map(str::trim_start)
-            .unwrap_or(line);
+        let line = strip_export_prefix(line);
 
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -44,7 +48,7 @@ pub fn parse(contents: &str) -> ParsedEnv {
         }
 
         let Some(value) = unquote(value.trim()) else {
-            parsed.skipped.push(format!("{key}: unterminated quote"));
+            parsed.skipped.push(format!("{key}: invalid quoting"));
             continue;
         };
 
@@ -60,7 +64,7 @@ pub fn parse(contents: &str) -> ParsedEnv {
 
         parsed.entries.push(EnvEntry {
             key: key.to_string(),
-            value: value.to_string(),
+            value,
         });
     }
 
@@ -80,22 +84,58 @@ fn is_valid_key(key: &str) -> bool {
     characters.all(|character| character.is_ascii_alphanumeric() || character == '_')
 }
 
-fn unquote(value: &str) -> Option<&str> {
-    let bytes = value.as_bytes();
-    let (Some(&first), Some(&last)) = (bytes.first(), bytes.last()) else {
-        return Some(value);
+fn strip_export_prefix(line: &str) -> &str {
+    if let Some(rest) = line.strip_prefix("export")
+        && let Some(first) = rest.chars().next()
+        && first.is_ascii_whitespace()
+    {
+        return rest.trim_start();
+    }
+    line
+}
+
+fn unquote(value: &str) -> Option<String> {
+    let mut chars = value.chars();
+    let Some(first) = chars.next() else {
+        return Some(String::new());
     };
 
-    let quoted = first == b'"' || first == b'\'';
-    if !quoted {
-        return Some(value);
+    if first != '"' && first != '\'' {
+        return Some(value.to_string());
     }
 
-    if bytes.len() < 2 || last != first {
+    let mut out = String::with_capacity(value.len().saturating_sub(2));
+    let mut closed = false;
+
+    while let Some(ch) = chars.next() {
+        if first == '"' && ch == '\\' {
+            let escaped = chars.next()?;
+            match escaped {
+                '\\' | '"' | '\'' | '$' => out.push(escaped),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                other => {
+                    out.push('\\');
+                    out.push(other);
+                }
+            }
+            continue;
+        }
+
+        if ch == first {
+            closed = true;
+            break;
+        }
+
+        out.push(ch);
+    }
+
+    if !closed || chars.next().is_some() {
         return None;
     }
 
-    Some(&value[1..value.len() - 1])
+    Some(out)
 }
 
 #[cfg(test)]
@@ -177,7 +217,7 @@ mod tests {
             parsed
                 .skipped
                 .iter()
-                .any(|reason| reason.contains("unterminated"))
+                .any(|reason| reason.contains("invalid quoting"))
         );
     }
 
@@ -197,5 +237,18 @@ mod tests {
         assert!(!is_valid_key("1LEADING_DIGIT"));
         assert!(!is_valid_key("WITH-DASH"));
         assert!(!is_valid_key("WITH SPACE"));
+    }
+
+    #[test]
+    fn rejects_mismatched_inner_quotes_and_supports_escapes_and_tabs() {
+        let parsed = parse("export\tTAB_KEY=ok\nESCAPED=\"a\\\"b\\\\c\"\nBROKEN=\"a\" \"b\"\n");
+
+        assert_eq!(parsed.entries.len(), 2);
+        assert_eq!(parsed.entries[0].key, "TAB_KEY");
+        assert_eq!(parsed.entries[0].value, "ok");
+        assert_eq!(parsed.entries[1].key, "ESCAPED");
+        assert_eq!(parsed.entries[1].value, "a\"b\\c");
+        assert_eq!(parsed.skipped.len(), 1);
+        assert!(parsed.skipped[0].contains("BROKEN"));
     }
 }

@@ -2,6 +2,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use reqwest::{Method, StatusCode, blocking::Client};
 use serde_json::{Value, json};
 use std::time::Duration;
+use zeroize::Zeroize;
 
 use crate::config::Settings;
 use crate::secrets::Database;
@@ -15,6 +16,12 @@ pub struct NotionClient {
     client: Client,
     token: String,
     data_source_id: String,
+}
+
+impl Drop for NotionClient {
+    fn drop(&mut self) {
+        self.token.zeroize();
+    }
 }
 
 impl NotionClient {
@@ -56,8 +63,9 @@ impl NotionClient {
 
             let status = response.status();
 
-            if status == StatusCode::TOO_MANY_REQUESTS && attempt < RATE_LIMIT_ATTEMPTS {
-                let wait = retry_after(&response).unwrap_or(Duration::from_secs(1));
+            if is_retryable_status(status) && attempt < RATE_LIMIT_ATTEMPTS {
+                let wait =
+                    retry_after(&response).unwrap_or_else(|| Duration::from_secs(attempt as u64));
                 std::thread::sleep(wait.min(MAX_RETRY_WAIT));
                 continue;
             }
@@ -148,6 +156,16 @@ fn update_payload(properties: &Value) -> Value {
 
 fn archive_payload() -> Value {
     json!({ "archived": true })
+}
+
+fn is_retryable_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT
+    )
 }
 
 fn retry_after(response: &reqwest::blocking::Response) -> Option<Duration> {

@@ -50,33 +50,75 @@ pub fn parse_frequency(value: &str) -> Option<Frequency> {
         return None;
     }
 
+    if value.contains("semi-annual")
+        || value.contains("semiannual")
+        || value.contains("bi-annual")
+        || value.contains("biannual")
+    {
+        return Some(Frequency::Months(6));
+    }
     if value.contains("year") || value.contains("annual") {
-        return Some(Frequency::Months(12));
+        let count = unit_count(&value)?;
+        let months = u32::try_from(count).ok()?.checked_mul(12)?;
+        return Some(Frequency::Months(months));
     }
     if value.contains("quarter") {
-        return Some(Frequency::Months(3));
+        let count = unit_count(&value)?;
+        let months = u32::try_from(count).ok()?.checked_mul(3)?;
+        return Some(Frequency::Months(months));
     }
     if value.contains("month") {
-        return Some(Frequency::Months(
-            number_in(&value).unwrap_or(1).max(1) as u32
-        ));
+        let count = unit_count(&value)?;
+        return Some(Frequency::Months(u32::try_from(count).ok()?));
+    }
+    if value.contains("biweekly") || value.contains("bi-weekly") || value.contains("fortnight") {
+        return Some(Frequency::Days(14));
     }
     if value.contains("week") {
-        return Some(Frequency::Days(number_in(&value).unwrap_or(1).max(1) * 7));
+        let count = unit_count(&value)?;
+        return Some(Frequency::Days(count.checked_mul(7)?));
+    }
+    if value.contains("daily") {
+        return Some(Frequency::Days(1));
     }
     if value.contains("day") {
-        return Some(Frequency::Days(number_in(&value).unwrap_or(1).max(1)));
+        return Some(Frequency::Days(unit_count(&value)?));
     }
 
     None
 }
 
-fn number_in(value: &str) -> Option<i64> {
-    let digits: String = value
-        .chars()
-        .filter(|character| character.is_ascii_digit())
-        .collect();
-    digits.parse().ok()
+/// Count of units before a time-word: defaults to 1 when no digits are
+/// present, but fails loudly when the digits do not fit an `i64` instead of
+/// silently falling back to 1.
+fn unit_count(value: &str) -> Option<i64> {
+    match first_number_in(value) {
+        Some(None) => Some(1),
+        Some(Some(count)) => Some(count.max(1)),
+        None => None,
+    }
+}
+
+/// Returns `None` when the digits overflow, `Some(None)` when no digits are
+/// present, and `Some(Some(value))` otherwise.
+fn first_number_in(value: &str) -> Option<Option<i64>> {
+    let mut started = false;
+    let mut digits = String::new();
+
+    for character in value.chars() {
+        if character.is_ascii_digit() {
+            started = true;
+            digits.push(character);
+        } else if started {
+            break;
+        }
+    }
+
+    if digits.is_empty() {
+        Some(None)
+    } else {
+        digits.parse::<i64>().ok().map(Some)
+    }
 }
 
 pub fn add_frequency(date: NaiveDate, frequency: Frequency) -> Option<NaiveDate> {
@@ -109,6 +151,7 @@ pub fn effective_due_date(credential: &Credential) -> Option<NaiveDate> {
 pub fn due_alerts(credentials: &[Credential], today: NaiveDate) -> Vec<RotationAlert> {
     let mut alerts: Vec<RotationAlert> = credentials
         .iter()
+        .filter(|credential| !is_retired_status(credential.status.as_deref()))
         .filter_map(|credential| {
             let due = effective_due_date(credential)?;
             let days = (due - today).num_days();
@@ -125,6 +168,15 @@ pub fn due_alerts(credentials: &[Credential], today: NaiveDate) -> Vec<RotationA
             .then_with(|| left.name.cmp(&right.name))
     });
     alerts
+}
+
+fn is_retired_status(status: Option<&str>) -> bool {
+    matches!(
+        status
+            .map(|value| value.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("inactive" | "revoked")
+    )
 }
 
 pub fn notification_body(alerts: &[RotationAlert]) -> String {
@@ -388,5 +440,37 @@ mod tests {
             notification_fingerprint(&alerts, today()),
             notification_fingerprint(&other, today())
         );
+    }
+
+    #[test]
+    fn parse_frequency_handles_edge_cases() {
+        assert_eq!(parse_frequency("daily"), Some(Frequency::Days(1)));
+        assert_eq!(parse_frequency("biweekly"), Some(Frequency::Days(14)));
+        assert_eq!(parse_frequency("fortnight"), Some(Frequency::Days(14)));
+        assert_eq!(parse_frequency("semi-annual"), Some(Frequency::Months(6)));
+        assert_eq!(parse_frequency("biannual"), Some(Frequency::Months(6)));
+        assert_eq!(
+            parse_frequency("Every 2-3 months"),
+            Some(Frequency::Months(2))
+        );
+        assert_eq!(
+            parse_frequency("Every 180 days (v2)"),
+            Some(Frequency::Days(180))
+        );
+        assert_eq!(parse_frequency("Every 9999999999999999999 weeks"), None);
+    }
+
+    #[test]
+    fn due_alerts_ignores_inactive_and_revoked_credentials() {
+        let mut active = credential("Active", Some("2026-06-10"));
+        active.status = Some("Active".into());
+        let mut inactive = credential("Inactive", Some("2026-06-10"));
+        inactive.status = Some("Inactive".into());
+        let mut revoked = credential("Revoked", Some("2026-06-10"));
+        revoked.status = Some("Revoked".into());
+
+        let alerts = due_alerts(&[active, inactive, revoked], today());
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].name, "Active");
     }
 }
