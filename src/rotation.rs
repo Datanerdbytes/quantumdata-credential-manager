@@ -179,6 +179,7 @@ fn is_retired_status(status: Option<&str>) -> bool {
     )
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub fn notification_body(alerts: &[RotationAlert]) -> String {
     let overdue = alerts.iter().filter(|alert| alert.is_overdue()).count();
     let due_soon = alerts.len() - overdue;
@@ -205,6 +206,7 @@ pub fn notification_body(alerts: &[RotationAlert]) -> String {
     format!("{}. {names}", summary.join(" · "))
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub fn notification_fingerprint(alerts: &[RotationAlert], today: NaiveDate) -> String {
     let alerts = alerts
         .iter()

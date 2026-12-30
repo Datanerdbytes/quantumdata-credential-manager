@@ -118,6 +118,7 @@ const SPLASH_COLORS: [Color; 4] = [
 ];
 const SPLASH_DURATION: Duration = Duration::from_millis(1500);
 const SPLASH_FRAME: Duration = Duration::from_millis(45);
+#[cfg(target_os = "macos")]
 const ROTATION_NOTICE_META: &str = "rotation-notified";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

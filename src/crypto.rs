@@ -12,8 +12,11 @@ pub type Key = [u8; KEY_LEN];
 
 const VERSION_PREFIX: &str = "enc:v1:";
 const AAD: &[u8] = b"quantumdata:sqlite:v1";
+#[cfg(target_os = "macos")]
 const KEYCHAIN_SERVICE: &str = "com.quantumdata.credentials";
+#[cfg(target_os = "macos")]
 const KEYCHAIN_ACCOUNT: &str = "master-key";
+#[cfg(target_os = "macos")]
 const KEYCHAIN_BACKUP_ACCOUNT: &str = "master-key-previous";
 const MASTER_KEY_ENV: &str = "QUANTUMDATA_MASTER_KEY";
 
