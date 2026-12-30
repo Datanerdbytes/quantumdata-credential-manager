@@ -326,7 +326,7 @@ Dates must use `YYYY-MM-DD` (an ISO timestamp such as `2026-01-01T10:00:00Z` is 
 ### Credential flows
 
 - **Add Credential**
-  - *Create a new credential* — enter metadata, then the secret. The app creates the SQLite row first, then the Notion page.
+  - *Create a new credential* — enter metadata, then the secret. The app creates the SQLite row first, then the Notion page. A name that already exists (case-insensitive) or a secret already stored under another credential is rejected before anything is written.
   - *Use an existing credential* — pick a secret already in SQLite and register new metadata in Notion. This is the working path; the standalone **Register Existing Credential** menu entry is still a placeholder.
 - **Import .env File** — enter a path (for example `~/project/.env`) plus optional environment, owner, repository, and rotation frequency. The app imports every valid `KEY=VALUE` line: the secret goes to SQLite titled with the variable name, and the metadata is registered in Notion. Blank values, invalid variable names, file duplicates, and entries already registered in Notion are skipped. If a local secret with the same title exists but has no Notion entry, the importer links it instead of creating a duplicate, so re-running after fixing an error resumes where it stopped. Notion failures are reported per key without stopping the rest.
 - **Search / Retrieve Credential** — filter as you type across name, owner, environment, repository, and environment variable. Open details, press `c` to copy.
@@ -334,7 +334,11 @@ Dates must use `YYYY-MM-DD` (an ISO timestamp such as `2026-01-01T10:00:00Z` is 
 - **Update Credential** — choose an entry, edit the prefilled metadata, then optionally type a replacement secret. Leave the secret field empty and press `Enter` to keep the current secret.
 - **Rotate Credential** — choose an entry, type the new secret (hidden), and press `Enter`. The app updates SQLite and Notion, sets `Last Rotated` to today, and derives the next `Next Rotation Due` from the rotation frequency. The list refreshes in the background afterward.
 - **Rotate Master Key** — type `ROTATE` to confirm. The app generates a fresh 32-byte key, stores it in the Keychain, re-encrypts every stored secret and the Notion token in one transaction, and restores the old key if the re-encryption fails. Requires the macOS Keychain (unavailable when `QUANTUMDATA_MASTER_KEY` is set).
+- **Restore from Backup** — enter the path to a backup database (for example `data/credentials.db.locked-*`) and press `Enter`. The app copies every secret whose id is not already present, and carries over the Notion token only if this store has none. The backup must open with the master key already loaded here; a backup sealed under a different, lost key cannot be read and the restore fails before writing anything. This is the recovery path for an empty store: point it at your backup, then re-point any stale Notion references by re-importing the `.env`.
+- **Wipe All Secrets** — type `WIPE` to confirm, then press `Enter` to delete every row in the local `secrets` table in one step. Use this when the Notion entries point at secrets that no longer exist locally and you want a clean slate rather than deleting them one by one. Notion pages and the stored Notion API key are left untouched; only local secrets are removed. This cannot be undone.
+- **Wipe Notion Credentials** — type `WIPE` to confirm, then press `Enter` to archive every credential page in the Notion data source, one page at a time on a background thread. Notion has no hard delete, so this moves each page to the trash. Local secrets and the stored Notion API key are left untouched; a page that cannot be archived is counted in the result and does not stop the rest. This cannot be undone.
 - **Rotation reminders** — when a credential is due within 7 days (or overdue), the menu shows a banner listing the most urgent entries. A single aggregated macOS notification is delivered at most once per day; enable notifications for Script Editor or Terminal if macOS suppresses them.
+- **Store health banner** — when something is wrong, every screen shows how many secrets the store holds, whether the Notion token is set, and whether the master key is loaded. An empty store adds an `EMPTY — copy will fail` note, so a reset database is obvious before you try to copy a credential. A healthy store shows no banner at all.
 - **Store / Delete Notion API Key** — manage the integration token in SQLite.
 - **Delete Credential** — archives the Notion page and deletes the local secret. If the stored reference is stale, the app falls back to a unique case-insensitive title match; if several secrets share that title, it refuses to guess.
 
@@ -367,7 +371,14 @@ Dates must use `YYYY-MM-DD` (an ISO timestamp such as `2026-01-01T10:00:00Z` is 
 | Rotation notification never appears | Allow notifications for Script Editor/Terminal in **System Settings → Notifications**, and check the menu banner — it is the authoritative in-app alert. |
 | `Notion API error (object_not_found)` | The integration lacks access, or the ID is wrong. Share the database with the integration and use the data source ID, not the database page ID. |
 | `Notion API error (validation_error)` | A property name or type does not match the table in [Prepare the Notion database](#2-prepare-the-notion-database), or a select/date value is invalid. |
-| `No secret found for reference ...` | The Notion reference points to a missing row. Correct the `Credential Reference`, or rely on the title fallback when the title is unique. |
+| `No secret found for reference ...` | The Notion reference points to a missing row. If the message says the store is **EMPTY**, the database at `DB_PATH` was reset or is the wrong file — restore a backup there or re-import. Otherwise correct the `Credential Reference`, or rely on the title fallback when the title is unique. |
+| Restore from Backup reports `the backup is encrypted but no master key is loaded` | The backup is sealed but this store has no key. Launch the app normally so the Keychain key loads, or export `QUANTUMDATA_MASTER_KEY`, then retry. |
+| Restore from Backup reports the backup is under a different key | The backup was sealed with a different master key than the one loaded here. AES-256-GCM cannot read it without the original key; restore is not possible. Recover that key, or re-import the credentials from their source. |
+| Restore from Backup reports `Backup file not found` | The path is wrong or relative to a different directory. Use an absolute path; the hint names the working directory for relative paths. |
+| Wipe All Secrets says `No secrets to wipe` | The local `secrets` table is already empty; nothing to do. |
+| Wipe Notion Credentials reports `Notion API key not found` | Store the Notion token first, then retry. The wipe archives Notion pages and needs API access. |
+| Wipe Notion Credentials reports some pages `could not be archived` | Those pages failed (usually a permission or transient API error) while the rest were archived. Re-run to retry the failures. |
+| Wipe All Secrets / Wipe Notion Credentials did nothing after typing WIPE | The confirmation is case-insensitive but must be exactly `WIPE` (no extra characters), then press `Enter`. |
 | Credential disappears between launches | Two databases are in use. Set an absolute `DB_PATH` and remove stray `credentials.db` files. |
 | Delete says the title is ambiguous | Multiple local secrets share that name. Rename one or fix the `Credential Reference` in Notion. |
 | `Clipboard unavailable (pbcopy not found)` | Run the app directly on macOS, or set `QUANTUMDATA_ALLOW_STDOUT_SECRET=1` to print the secret to the terminal instead. Clear the terminal afterwards. |
@@ -387,7 +398,7 @@ scripts/verify.sh
 
 `scripts/verify.sh` runs the full local gauntlet: formatting, clippy with warnings denied, the test suite, and a smoke run of the real release binary that loads a throwaway master key, creates an encrypted database, and checks the encryption marker and file permissions — it never touches your Keychain or launches the TUI.
 
-The suite currently contains 89 tests covering metadata mapping, update property clearing, SQLite updates and deletes, encryption, migration, and master-key rotation, rotation parsing and alerts, TUI state transitions, and an end-to-end credential lifecycle. Tests use temporary databases and never touch your real database, the macOS Keychain, or the Notion API.
+The suite currently contains 133 tests covering metadata mapping, update property clearing, SQLite updates and deletes, encryption, migration, and master-key rotation, rotation parsing and alerts, TUI state transitions, and an end-to-end credential lifecycle. Tests use temporary databases and never touch your real database, the macOS Keychain, or the Notion API.
 
 Project layout:
 

@@ -12,8 +12,12 @@ pub type Key = [u8; KEY_LEN];
 
 const VERSION_PREFIX: &str = "enc:v1:";
 const AAD: &[u8] = b"quantumdata:sqlite:v1";
+#[cfg(target_os = "macos")]
 const KEYCHAIN_SERVICE: &str = "com.quantumdata.credentials";
+#[cfg(target_os = "macos")]
 const KEYCHAIN_ACCOUNT: &str = "master-key";
+#[cfg(target_os = "macos")]
+const KEYCHAIN_BACKUP_ACCOUNT: &str = "master-key-previous";
 const MASTER_KEY_ENV: &str = "QUANTUMDATA_MASTER_KEY";
 
 pub struct Cipher {
@@ -116,7 +120,7 @@ pub fn master_key_is_from_env() -> bool {
 pub fn store_master_key(key: &Key) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
-        store_keychain_key(key)
+        store_keychain_account(KEYCHAIN_ACCOUNT, key)
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -126,6 +130,62 @@ pub fn store_master_key(key: &Key) -> Result<()> {
             "Storing a master key requires the macOS Keychain. \
              On this platform the key must be provided via {MASTER_KEY_ENV}."
         )
+    }
+}
+
+/// Saves the previous master key in a separate Keychain slot before rotating
+/// the primary key, so a crash or SIGKILL between overwriting the primary slot
+/// and committing the SQLite re-encryption never leaves the old key lost.
+pub fn store_backup_master_key(key: &Key) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        store_keychain_account(KEYCHAIN_BACKUP_ACCOUNT, key)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = key;
+        bail!(
+            "Storing a master key backup requires the macOS Keychain. \
+             On this platform the key must be provided via {MASTER_KEY_ENV}."
+        )
+    }
+}
+
+/// Removes the temporary rotation backup slot once primary Keychain and
+/// database are verified to be in sync. Missing items are ignored.
+pub fn delete_backup_master_key() -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        match security_framework::passwords::delete_generic_password(
+            KEYCHAIN_SERVICE,
+            KEYCHAIN_BACKUP_ACCOUNT,
+        ) {
+            Ok(()) => Ok(()),
+            Err(error) if error.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(()),
+            Err(error) => Err(anyhow!(
+                "Failed to remove the backup master key from the macOS Keychain: {error}."
+            )),
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(())
+    }
+}
+
+/// Reads the backup master key saved during an interrupted rotation, if any.
+#[allow(dead_code)]
+pub fn load_backup_master_key() -> Result<Option<Key>> {
+    #[cfg(target_os = "macos")]
+    {
+        read_keychain_account(KEYCHAIN_BACKUP_ACCOUNT)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(None)
     }
 }
 
@@ -160,23 +220,23 @@ fn decode_key_bytes(bytes: &[u8]) -> Result<Key> {
 
 #[cfg(target_os = "macos")]
 fn load_keychain_key() -> Result<Key> {
-    if let Some(key) = read_keychain_key()? {
+    if let Some(key) = read_keychain_account(KEYCHAIN_ACCOUNT)? {
         return Ok(key);
     }
 
     let key = generate_master_key();
-    store_keychain_key(&key)?;
+    store_keychain_account(KEYCHAIN_ACCOUNT, &key)?;
     Ok(key)
 }
 
 // Keychain access goes through the Security framework instead of the
 // `security` CLI so the key never appears in a process argument list.
 #[cfg(target_os = "macos")]
-fn store_keychain_key(key: &Key) -> Result<()> {
+fn store_keychain_account(account: &str, key: &Key) -> Result<()> {
     let encoded = STANDARD.encode(key);
     security_framework::passwords::set_generic_password(
         KEYCHAIN_SERVICE,
-        KEYCHAIN_ACCOUNT,
+        account,
         encoded.as_bytes(),
     )
     .map_err(|error| {
@@ -193,8 +253,8 @@ fn store_keychain_key(key: &Key) -> Result<()> {
 const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
 
 #[cfg(target_os = "macos")]
-fn read_keychain_key() -> Result<Option<Key>> {
-    match security_framework::passwords::get_generic_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT) {
+fn read_keychain_account(account: &str) -> Result<Option<Key>> {
+    match security_framework::passwords::get_generic_password(KEYCHAIN_SERVICE, account) {
         Ok(bytes) => decode_key_bytes(&bytes).map(Some),
         // Only a genuinely missing item may take the generate-and-store path.
         // Any other failure (locked keychain, denied access) must surface:

@@ -1,13 +1,16 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use crate::models::Credential;
 use crate::notion::client::NotionClient;
 use crate::secrets::Database;
 
+const MAX_NOTION_TEXT_CHARS: usize = 2000;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewCredential {
     pub name: String,
+    pub status: Option<String>,
     pub purpose: String,
     pub credential_reference: String,
     pub environment_variable: String,
@@ -107,7 +110,10 @@ fn map_page(page: &Value) -> Result<Credential> {
 
 pub fn list_credentials(database: &Database) -> Result<Vec<Credential>> {
     let client = NotionClient::new(database)?;
+    list_credentials_with_client(&client)
+}
 
+pub fn list_credentials_with_client(client: &NotionClient) -> Result<Vec<Credential>> {
     let mut credentials = Vec::new();
     let mut cursor: Option<String> = None;
 
@@ -120,6 +126,17 @@ pub fn list_credentials(database: &Database) -> Result<Vec<Credential>> {
             .context("Notion response is missing the results array")?;
 
         for page in results {
+            let archived = page
+                .get("archived")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || page
+                    .get("in_trash")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+            if archived {
+                continue;
+            }
             credentials.push(map_page(page)?);
         }
 
@@ -245,12 +262,43 @@ fn date_property_or_clear(value: Option<&str>) -> Value {
     }
 }
 
-// Updates leave Status alone and explicitly clear emptied fields, because
-// Notion keeps the previous value when a property is omitted from a PATCH.
+fn validate_text_lengths(credential: &NewCredential) -> Result<()> {
+    for (label, value) in [
+        ("Name", credential.name.as_str()),
+        ("Purpose", credential.purpose.as_str()),
+        (
+            "Credential Reference",
+            credential.credential_reference.as_str(),
+        ),
+        (
+            "Environment Variable",
+            credential.environment_variable.as_str(),
+        ),
+        ("Repository", credential.repository.as_str()),
+        ("Owner", credential.owner.as_str()),
+    ] {
+        if value.chars().count() > MAX_NOTION_TEXT_CHARS {
+            bail!("{label} exceeds Notion's {MAX_NOTION_TEXT_CHARS}-character limit.");
+        }
+    }
+    Ok(())
+}
+
+// Updates leave Status alone unless explicitly provided, and explicitly clear
+// emptied fields, because Notion keeps the previous value when a property is
+// omitted from a PATCH.
 fn update_properties(credential: &NewCredential) -> Value {
     let mut properties = serde_json::Map::new();
 
     properties.insert("Name".into(), title_property(&credential.name));
+    if let Some(status) = credential
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        properties.insert("Status".into(), select_property(status));
+    }
     properties.insert(
         "Purpose".into(),
         text_property_or_clear(&credential.purpose),
@@ -290,6 +338,14 @@ fn update_properties(credential: &NewCredential) -> Value {
 
 pub fn create_credential(credential: &NewCredential, database: &Database) -> Result<()> {
     let client = NotionClient::new(database)?;
+    create_credential_with_client(credential, &client)
+}
+
+pub fn create_credential_with_client(
+    credential: &NewCredential,
+    client: &NotionClient,
+) -> Result<()> {
+    validate_text_lengths(credential)?;
     client.create_page(&credential_properties(credential))?;
     Ok(())
 }
@@ -299,8 +355,35 @@ pub fn update_credential(
     credential: &NewCredential,
     database: &Database,
 ) -> Result<()> {
+    validate_text_lengths(credential)?;
     let client = NotionClient::new(database)?;
     client.update_page(page_id, &update_properties(credential))?;
+    Ok(())
+}
+
+/// Repoints an existing Notion entry at another local secret. Only the
+/// `Credential Reference` property is patched, so every other property keeps
+/// the value it already has.
+#[allow(dead_code)]
+pub fn update_credential_reference(
+    page_id: &str,
+    reference: &str,
+    database: &Database,
+) -> Result<()> {
+    let client = NotionClient::new(database)?;
+    update_credential_reference_with_client(page_id, reference, &client)
+}
+
+pub fn update_credential_reference_with_client(
+    page_id: &str,
+    reference: &str,
+    client: &NotionClient,
+) -> Result<()> {
+    if reference.chars().count() > MAX_NOTION_TEXT_CHARS {
+        bail!("Credential Reference exceeds Notion's {MAX_NOTION_TEXT_CHARS}-character limit.");
+    }
+    let properties = json!({ "Credential Reference": text_property(reference) });
+    client.update_page(page_id, &properties)?;
     Ok(())
 }
 
@@ -310,6 +393,42 @@ pub fn archive_credential(page_id: &str, database: &Database) -> Result<()> {
     Ok(())
 }
 
+/// Result of archiving every Notion credential page. Each page is archived on
+/// its own, so some can fail while others succeed; the counts report both.
+#[derive(Debug, Default)]
+pub struct WipeNotionOutcome {
+    pub archived: usize,
+    pub failed: Vec<String>,
+}
+
+/// Archives every credential page in the configured data source, one page at a
+/// time. A single page that cannot be archived (a permission or transient API
+/// error) is recorded and does not abort the rest; the caller reports the
+/// counts. Notion has no hard delete, so "wipe" means archiving each page.
+pub fn archive_all_credentials(database: &Database) -> Result<WipeNotionOutcome> {
+    let client = NotionClient::new(database)?;
+    let credentials = list_credentials_with_client(&client)?;
+
+    let mut outcome = WipeNotionOutcome::default();
+    for credential in credentials {
+        let Some(page_id) = credential.id.as_deref().filter(|id| !id.trim().is_empty()) else {
+            outcome
+                .failed
+                .push(format!("{}: no page ID", credential.name));
+            continue;
+        };
+
+        match client.archive_page(page_id) {
+            Ok(_) => outcome.archived += 1,
+            Err(error) => outcome
+                .failed
+                .push(format!("{}: {error:#}", credential.name)),
+        }
+    }
+
+    Ok(outcome)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -317,6 +436,7 @@ mod tests {
     fn credential() -> NewCredential {
         NewCredential {
             name: "Test Credential".into(),
+            status: None,
             purpose: "Testing".into(),
             credential_reference: "sqlite://Developer Credentials/item/credential".into(),
             environment_variable: "TEST_API_KEY".into(),
@@ -419,5 +539,22 @@ mod tests {
 
         assert!(properties.get("Secret").is_none());
         assert!(properties.get("credential").is_none());
+    }
+
+    #[test]
+    fn update_properties_patches_status_when_provided() {
+        let mut credential = credential();
+        credential.status = Some("Inactive".into());
+        let properties = update_properties(&credential);
+
+        assert_eq!(properties["Status"]["select"]["name"], "Inactive");
+    }
+
+    #[test]
+    fn validate_text_lengths_rejects_oversized_fields() {
+        let mut credential = credential();
+        credential.purpose = "x".repeat(MAX_NOTION_TEXT_CHARS + 1);
+        let error = validate_text_lengths(&credential).expect_err("oversized purpose should fail");
+        assert!(error.to_string().contains("2000-character limit"));
     }
 }
